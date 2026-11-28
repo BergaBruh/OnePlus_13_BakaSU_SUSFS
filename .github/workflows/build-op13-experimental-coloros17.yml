@@ -172,7 +172,7 @@ jobs:
           set -euo pipefail
           [[ "$ACTUAL_DEV" == "$EXPECTED_DEV" ]]
           [[ "$ACTUAL_SUSFS" == f98f08223bbf469cc0a1542166383d253557fc32 && "$ACTUAL_VERSION" == v2.4.0 ]]
-          grep -Eq 'KERNEL_SU_UAPI_VERSION[[:space:]]*=[[:space:]]*6[[:space:]]*;' "$GITHUB_WORKSPACE/OP13/kernel_platform/KernelSU/uapi/supercall.h"
+          grep -Eq 'KERNEL_SU_UAPI_VERSION[[:space:]]*=[[:space:]]*6[[:space:]]*;' "$KSU_FOLDER/uapi/supercall.h"
           echo '::warning::Manager and device compatibility are unverified'
 
       - name: Verify resolved immutable pins
@@ -196,7 +196,7 @@ jobs:
           # A successful compilation does not guarantee that the manager and
           # the embedded driver implement the same UAPI. Check the actual
           # checked-out BakaSU tree before publishing an experimental ZIP.
-          kernel_uapi_header="$GITHUB_WORKSPACE/OP13/kernel_platform/KernelSU/uapi/supercall.h"
+          kernel_uapi_header="$KSU_FOLDER/uapi/supercall.h"
           [[ -f "$kernel_uapi_header" ]] || {
             echo "::error::BakaSU UAPI header missing from the kernel checkout"
             exit 1

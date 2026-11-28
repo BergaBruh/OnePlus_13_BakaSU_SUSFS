@@ -6,6 +6,8 @@ from pathlib import Path
 import json
 import re
 import subprocess
+import tempfile
+import os
 import textwrap
 
 for path in Path('.github/workflows').glob('*.yml'):
@@ -33,6 +35,8 @@ for path in ('.github/workflows/build-op13-all.yml', '.github/workflows/build-op
     assert "experimental_susfs_240: 'true'" in text
     assert text.index('Verify SUSFS 2.4 and BakaSU driver UAPI') < text.index('uses: actions/upload-artifact@v7')
     assert 'KERNEL_SU_UAPI_VERSION' in text
+    assert '$KSU_FOLDER/uapi/supercall.h' in text
+    assert '$GITHUB_WORKSPACE/OP13/kernel_platform/KernelSU/uapi/supercall.h' not in text
 aggregate = Path('.github/workflows/build-op13-all.yml').read_text()
 assert "if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release }}" in aggregate
 
@@ -48,6 +52,19 @@ for required in (
 action = Path('.github/actions/build-kernel/action.yml').read_text()
 assert '[ "$OP_OS_VERSION" = COS17 ] && [ "$OP_MANIFEST" = oneplus_13_global_cos17_source_fallback_6.6.118.xml ]' in action
 assert 'HMBIRD_OS=A16' in action
+assert '$KSU_FOLDER/uapi/supercall.h' in workflow
+assert '$GITHUB_WORKSPACE/OP13/kernel_platform/KernelSU/uapi/supercall.h' not in workflow
+with tempfile.TemporaryDirectory() as tmp:
+    for model in ('OP13', 'OP13-6.6.30', 'OP13-CPH', 'OP13-PJZ'):
+        root = Path(tmp) / model / 'kernel_platform/KernelSU'
+        (root / 'uapi').mkdir(parents=True)
+        header = root / 'uapi/supercall.h'
+        header.write_text('KERNEL_SU_UAPI_VERSION = 6;\n')
+        command = "grep -Eq 'KERNEL_SU_UAPI_VERSION[[:space:]]*=[[:space:]]*6[[:space:]]*;' \"$KSU_FOLDER/uapi/supercall.h\""
+        shell_root = subprocess.check_output(['cygpath', '-u', str(root)], text=True).strip() if os.name == 'nt' else str(root)
+        subprocess.run(['bash', '-c', command], env={**os.environ, 'KSU_FOLDER': shell_root}, check=True)
+        header.write_text('KERNEL_SU_UAPI_VERSION = 5;\n')
+        assert subprocess.run(['bash', '-c', command], env={**os.environ, 'KSU_FOLDER': shell_root}).returncode != 0
 assert 'gh release' not in workflow
 assert '\n  push:' not in workflow
 for script in re.findall(r'(?ms)^        run: \|\n(.*?)(?=^      - name:|\Z)', workflow):

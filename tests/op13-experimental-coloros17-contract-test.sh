@@ -107,7 +107,7 @@ required_direct_zip_contract = [
     'META-INF/com/google/android/updater-script',
     'tools/ak3-core.sh',
     'entries_file="$RUNNER_TEMP/cos17-ak3-zip-entries.txt"',
-    'KernelSU/uapi/supercall.h',
+    '$KSU_FOLDER/uapi/supercall.h',
     'KERNEL_SU_UAPI_VERSION',
     'kernel_driver_uapi_version',
     'path: ${{ github.workspace }}/${{ steps.stage.outputs.staged_name }}',
