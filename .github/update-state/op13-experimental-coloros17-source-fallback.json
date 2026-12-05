@@ -11,7 +11,7 @@
     "device": "OnePlus 13 Global",
     "model": "CPH2653",
     "firmware_family": "ColorOS",
-    "requested_firmware_version": "17.x EU/GLO",
+    "requested_firmware_version": "17.0.1.202(EX01)",
     "userspace_android_version": "android17",
     "source_firmware_family": "OxygenOS",
     "source_firmware_version": "16.0.9.401(EX01)",
@@ -24,7 +24,7 @@
     "built_kernel_uts_release": "6.6.118-android15",
     "config": "configs/coloros17/OP13-GLOBAL-EXPERIMENTAL-6.6.118.json",
     "manifest": "manifests/coloros17/oneplus_13_global_cos17_source_fallback_6.6.118.xml",
-    "source_checked_on": "2026-11-03",
+    "source_checked_on": "2026-12-05",
     "kernel_driver_uapi_version": 6
   },
   "sources": {
@@ -41,13 +41,13 @@
     "resukisu": {
       "repository": "Baka-SU/BakaSU",
       "ref": "dev",
-      "sha": "d8d96fca0586e852d7f14a1a8b808d03201b136c"
+      "sha": "1609be89028019b5a6b41b1c0ca5d282380ee131"
     },
     "susfs": {
       "repository": "https://gitlab.com/simonpunk/susfs4ksu",
       "ref": "gki-android15-6.6",
       "version": "v2.4.0",
-      "sha": "f98f08223bbf469cc0a1542166383d253557fc32"
+      "sha": "58c8f2585cb6c7d790d254cb72cf939c23ef978e"
     }
   }
 }

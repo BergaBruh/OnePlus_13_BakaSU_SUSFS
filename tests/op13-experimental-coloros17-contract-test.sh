@@ -36,6 +36,7 @@ if validation != {
 target = state.get("target", {})
 expected_target = {
     "firmware_family": "ColorOS",
+    "requested_firmware_version": "17.0.1.202(EX01)",
     "userspace_android_version": "android17",
     "source_firmware_family": "OxygenOS",
     "source_firmware_version": "16.0.9.401(EX01)",
@@ -73,8 +74,8 @@ sources = state.get("sources", {})
 expected_sources = {
     "kernel_common": "e1b346b6b4f4096eb342ae3684838a942fd6f6c4",
     "kernel_modules": "d50b305f7da9e14715a25120a4ac7b1a4b8b97c3",
-    "resukisu": "d8d96fca0586e852d7f14a1a8b808d03201b136c",
-    "susfs": "f98f08223bbf469cc0a1542166383d253557fc32",
+    "resukisu": "1609be89028019b5a6b41b1c0ca5d282380ee131",
+    "susfs": "58c8f2585cb6c7d790d254cb72cf939c23ef978e",
 }
 for key, sha in expected_sources.items():
     if sources.get(key, {}).get("sha") != sha:
@@ -89,6 +90,7 @@ if projects.get("android_kernel_modules_and_devicetree_oneplus_sm8750", {}).get(
 
 required_workflow_text = [
     "Experimental OP13 Global ColorOS 17 source-fallback",
+    "17.0.1.202(EX01)",
     "op13-experimental-coloros17-source-fallback.json",
     "OP13-GLOBAL-EXPERIMENTAL-6.6.118.json",
     "oneplus_13_global_cos17_source_fallback_6.6.118.xml",

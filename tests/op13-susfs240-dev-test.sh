@@ -23,11 +23,25 @@ for path in Path('configs').rglob('*.json'):
     for feature in ('hmbird', 'bbg', 'bbr', 'bbr3', 'ttl', 'ip_set', 'unicode', 'ntsync'):
         assert config.get(feature) is True, f'{path}: {feature} must be enabled'
 
-for state_path in ('.github/update-state/op13-upstreams.json', '.github/update-state/op13-experimental-resukisu-susfs.json', '.github/update-state/op13-experimental-coloros17-source-fallback.json'):
+expected_state_pins = {
+    '.github/update-state/op13-upstreams.json': (
+        'd8d96fca0586e852d7f14a1a8b808d03201b136c',
+        'f98f08223bbf469cc0a1542166383d253557fc32',
+    ),
+    '.github/update-state/op13-experimental-resukisu-susfs.json': (
+        'd8d96fca0586e852d7f14a1a8b808d03201b136c',
+        'f98f08223bbf469cc0a1542166383d253557fc32',
+    ),
+    '.github/update-state/op13-experimental-coloros17-source-fallback.json': (
+        '1609be89028019b5a6b41b1c0ca5d282380ee131',
+        '58c8f2585cb6c7d790d254cb72cf939c23ef978e',
+    ),
+}
+for state_path, (expected_resukisu_sha, expected_susfs_sha) in expected_state_pins.items():
     sources = json.loads(Path(state_path).read_text())['sources']
     assert sources['resukisu']['ref'] == 'dev'
-    assert sources['resukisu']['sha'] == 'd8d96fca0586e852d7f14a1a8b808d03201b136c'
-    assert sources['susfs']['sha'] == 'f98f08223bbf469cc0a1542166383d253557fc32'
+    assert sources['resukisu']['sha'] == expected_resukisu_sha
+    assert sources['susfs']['sha'] == expected_susfs_sha
     assert sources['susfs']['version'] == 'v2.4.0'
 
 for path in ('.github/workflows/build-op13-all.yml', '.github/workflows/build-op13-experimental-resukisu-susfs.yml', '.github/workflows/build-op13-experimental-coloros17.yml'):
