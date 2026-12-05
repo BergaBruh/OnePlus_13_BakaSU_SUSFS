@@ -74,8 +74,8 @@ sources = state.get("sources", {})
 expected_sources = {
     "kernel_common": "e1b346b6b4f4096eb342ae3684838a942fd6f6c4",
     "kernel_modules": "d50b305f7da9e14715a25120a4ac7b1a4b8b97c3",
-    "resukisu": "1609be89028019b5a6b41b1c0ca5d282380ee131",
-    "susfs": "58c8f2585cb6c7d790d254cb72cf939c23ef978e",
+    "resukisu": "9db350ac963bb7f5788e13af7975e501918b45a8",
+    "susfs": "f98f08223bbf469cc0a1542166383d253557fc32",
 }
 for key, sha in expected_sources.items():
     if sources.get(key, {}).get("sha") != sha:

@@ -33,8 +33,8 @@ expected_state_pins = {
         'f98f08223bbf469cc0a1542166383d253557fc32',
     ),
     '.github/update-state/op13-experimental-coloros17-source-fallback.json': (
-        '1609be89028019b5a6b41b1c0ca5d282380ee131',
-        '58c8f2585cb6c7d790d254cb72cf939c23ef978e',
+        '9db350ac963bb7f5788e13af7975e501918b45a8',
+        'f98f08223bbf469cc0a1542166383d253557fc32',
     ),
 }
 for state_path, (expected_resukisu_sha, expected_susfs_sha) in expected_state_pins.items():
