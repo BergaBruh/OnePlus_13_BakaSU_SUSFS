@@ -1243,6 +1243,10 @@ runs:
         bash "$RESUKISU_SETUP" "$RESUKISU_REF"
         
         cd KernelSU
+        if [[ "$RESUKISU_REF" =~ ^[0-9a-f]{40}$ ]] && [[ "$(git rev-parse HEAD)" != "$RESUKISU_REF" ]]; then
+          echo "Requested immutable BakaSU commit $RESUKISU_REF not checked out by setup.sh; fetching directly..."
+          git fetch origin "$RESUKISU_REF" && git checkout --quiet --detach "$RESUKISU_REF" || true
+        fi
         
         BASE_VERSION=30700
         KSU_VERSION=$(expr $(/usr/bin/git rev-list --count HEAD) "+" $BASE_VERSION)

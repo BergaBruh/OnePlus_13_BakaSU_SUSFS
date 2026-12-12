@@ -60,6 +60,7 @@ runs:
 
         python3 - <<'PY'
         import os
+        import random
         import re
         import xml.etree.ElementTree as ET
 
@@ -107,6 +108,7 @@ runs:
         import xml.etree.ElementTree as ET
         import subprocess
         import os
+        import random
         import re
         import shlex
         import shutil
@@ -347,7 +349,7 @@ runs:
                 os.makedirs(path, exist_ok=True)
 
             start_time = time.time()
-            MAX_ATTEMPTS = 3
+            MAX_ATTEMPTS = 5
             quoted_path = shlex.quote(path)
             quoted_url = shlex.quote(url)
 
@@ -410,7 +412,7 @@ runs:
                             f"tar {TAR_DECOMPRESS_OPT} -x --record-size=1M --no-same-owner -C {quoted_path} {strip}"
                         )
                         subprocess.run(["bash", "-c", extract_cmd], check=True)
-                    elif streamable:
+                    elif streamable and attempt <= 2:
                         # GitHub dynamic archive endpoints do not support HTTP Range requests;
                         # stream directly through pigz + tar to overlap network, CPU, and disk I/O
                         # with zero temporary /dev/shm footprint.
@@ -425,12 +427,30 @@ runs:
                             f"tar -x --record-size=1M --no-same-owner -C {quoted_path} {strip}"
                         )
                         subprocess.run(["bash", "-c", stream_cmd], check=True)
+                    elif streamable:
+                        # Fallback after repeated stream failures: download archive to temp storage first, then extract.
+                        temp_workspace = tempfile.mkdtemp(prefix="sync_", dir=choose_temp_root())
+                        direct_file = "github_archive.tar.gz"
+                        archive_path = os.path.join(temp_workspace, direct_file)
+                        dl_cmd = (
+                            f"curl --fail --location --silent --show-error --proto '=https' "
+                            f"--connect-timeout 30 --max-time 600 --retry 3 --retry-all-errors --retry-delay 5 "
+                            f"-H 'Accept: */*' -o {shlex.quote(archive_path)} {quoted_url}"
+                        )
+                        if DEBUG:
+                            print(f"  [FALLBACK] Fetching: {url}")
+                        subprocess.run(["bash", "-c", dl_cmd], check=True)
+                        extract_cmd = (
+                            f"tar {TAR_DECOMPRESS_OPT} -x --record-size=1M --no-same-owner "
+                            f"-f {shlex.quote(archive_path)} -C {quoted_path} {strip}"
+                        )
+                        subprocess.run(extract_cmd, shell=True, check=True)
                     else:
                         temp_workspace = tempfile.mkdtemp(prefix="sync_", dir=choose_temp_root())
                         direct_file = "dynamic_file.tar.gz"
                         archive_path = os.path.join(temp_workspace, direct_file)
                         aria_cmd = (
-                            f"aria2c -x16 -s16 -k1M -j16 --allow-overwrite=true --retry-wait=5 --max-tries=10 "
+                            f"aria2c -x4 -s4 -k1M -j4 --allow-overwrite=true --retry-wait=5 --max-tries=10 "
                             f"-d {shlex.quote(temp_workspace)} -o {direct_file} "
                             f"{aria_quiet_flags} {aria2_headers} {quoted_url}"
                         )
@@ -452,11 +472,11 @@ runs:
                     if stderr.strip():
                         print(f"   Stderr: {stderr.strip()}")
                     if attempt < MAX_ATTEMPTS:
-                        time.sleep(5)
+                        time.sleep(attempt * 5 + random.randint(1, 5))
                 except Exception as e:
                     print(f"  [RETRY {attempt}/{MAX_ATTEMPTS}] {name} failed: {type(e).__name__}: {e}")
                     if attempt < MAX_ATTEMPTS:
-                        time.sleep(5)
+                        time.sleep(attempt * 5 + random.randint(1, 5))
                 finally:
                     if temp_workspace and os.path.exists(temp_workspace):
                         shutil.rmtree(temp_workspace, ignore_errors=True)
