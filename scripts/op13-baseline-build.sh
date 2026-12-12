@@ -170,10 +170,20 @@ clone_pinned_checkout() {
   staging_root=$(mktemp -d "${TMPDIR:-/tmp}/op13-baseline-fetch.XXXXXX") || return
   staging_dir="$staging_root/checkout"
 
-  if ! git clone --filter=blob:none "$remote" "$staging_dir" ||
-    ! git -C "$staging_dir" checkout --detach "$commit"; then
-    rm -rf "$staging_root"
-    return 1
+  # Prefer a depth-1 single-commit partial fetch to avoid downloading full repo
+  # history or checking out an unused default branch. Fall back to a partial
+  # no-checkout clone if the remote disallows direct SHA fetches.
+  if ! (
+    git init --quiet "$staging_dir" &&
+    git -C "$staging_dir" fetch --depth=1 --filter=blob:none --no-tags "$remote" "$commit" &&
+    git -C "$staging_dir" checkout --quiet --detach FETCH_HEAD
+  ); then
+    rm -rf "$staging_dir"
+    if ! git clone --no-checkout --filter=blob:none "$remote" "$staging_dir" ||
+      ! git -C "$staging_dir" checkout --detach "$commit"; then
+      rm -rf "$staging_root"
+      return 1
+    fi
   fi
 
   if [[ -d "$destination" ]]; then

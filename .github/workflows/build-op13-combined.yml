@@ -1,0 +1,101 @@
+name: Build OP13 (Standard + Experimental ColorOS 17)
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_standard:
+        description: Build standard OP13 matrix (6 OOS15 + OOS16 variants)
+        required: true
+        type: boolean
+        default: true
+      run_experimental_coloros17:
+        description: Build experimental ColorOS 17.0.1.202(EX01) source-fallback (artifact only, never published)
+        required: true
+        type: boolean
+        default: true
+      optimize_level:
+        description: Compiler optimization level for standard build
+        required: true
+        type: choice
+        options: [O2, O3]
+        default: O2
+      clean_build:
+        description: Clean build without restored ccache for standard build
+        required: true
+        type: boolean
+        default: false
+      publish_standard_release:
+        description: Publish GitHub Release for standard OOS15/OOS16 variants only (never ColorOS 17)
+        required: true
+        type: boolean
+        default: false
+      debug:
+        description: Upload diagnostic artifacts for standard build
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-op13-combined-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate launch selection
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Validate inputs and summarize build plan
+        shell: bash
+        env:
+          RUN_STANDARD: ${{ inputs.run_standard }}
+          RUN_COS17: ${{ inputs.run_experimental_coloros17 }}
+          OPTIMIZE_LEVEL: ${{ inputs.optimize_level }}
+          CLEAN_BUILD: ${{ inputs.clean_build }}
+          PUBLISH_STANDARD: ${{ inputs.publish_standard_release }}
+          DEBUG_MODE: ${{ inputs.debug }}
+        run: |
+          set -euo pipefail
+          if [ "$RUN_STANDARD" != "true" ] && [ "$RUN_COS17" != "true" ]; then
+            echo "::error::Select at least one build target (run_standard or run_experimental_coloros17)."
+            exit 1
+          fi
+          if [ "$PUBLISH_STANDARD" = "true" ] && [ "$RUN_STANDARD" != "true" ]; then
+            echo "::error::publish_standard_release requires run_standard=true (experimental ColorOS 17 is never published)."
+            exit 1
+          fi
+
+          {
+            echo "## Combined OP13 Build Launch"
+            echo ""
+            echo "| Target | Selected | Notes |"
+            echo "| --- | --- | --- |"
+            echo "| Standard OP13 (6 variants: OOS15 + OOS16) | \`$RUN_STANDARD\` | optimize=\`$OPTIMIZE_LEVEL\`, clean=\`$CLEAN_BUILD\`, debug=\`$DEBUG_MODE\`, release=\`$PUBLISH_STANDARD\` |"
+            echo "| Experimental ColorOS 17.0.1.202(EX01) fallback | \`$RUN_COS17\` | Directly flashable AK3 ZIP artifact only; never published to GitHub Releases |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  standard:
+    name: Standard OP13 (6 variants)
+    needs: validate
+    if: ${{ inputs.run_standard }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/build-op13-all.yml
+    with:
+      optimize_level: ${{ inputs.optimize_level }}
+      clean_build: ${{ inputs.clean_build }}
+      publish_release: ${{ inputs.publish_standard_release }}
+      debug: ${{ inputs.debug }}
+    secrets: inherit
+
+  experimental-coloros17:
+    name: Experimental ColorOS 17 fallback
+    needs: validate
+    if: ${{ inputs.run_experimental_coloros17 }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build-op13-experimental-coloros17.yml
+    secrets: inherit

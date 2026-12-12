@@ -30,15 +30,43 @@ on:
       - .github/update-state/op13-upstreams.json
       - .github/actions/build-kernel/**
       - .github/actions/kernel-source-sync/**
+      - .github/actions/setup-build-env/**
       - .github/workflows/build-op13-all.yml
+  workflow_call:
+    inputs:
+      optimize_level:
+        description: Compiler optimization level (O2 or O3)
+        required: false
+        type: string
+        default: O2
+      clean_build:
+        description: Clean build without restored ccache
+        required: false
+        type: boolean
+        default: false
+      publish_release:
+        description: Publish after independently validating the experimental builds
+        required: false
+        type: boolean
+        default: false
+      debug:
+        description: Upload diagnostic artifacts
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
+
+concurrency:
+  group: build-op13-all-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 jobs:
   build:
     name: Build ${{ matrix.slug }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -75,7 +103,6 @@ jobs:
             os: OOS16
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
-      CCACHE_LOGFILE: ${{ github.workspace }}/ccache.log
       CCACHE_MAXSIZE: 5G
       CCACHE_BASEDIR: ${{ github.workspace }}
       CCACHE_COMPILERCHECK: content
@@ -83,6 +110,7 @@ jobs:
       CCACHE_COMPRESSION: "true"
       CCACHE_COMPRESSION_LEVEL: "3"
       CCACHE_DIRECT: "true"
+      CCACHE_DEPEND: "true"
       CCACHE_FILE_CLONE: "true"
       CCACHE_INODE_CACHE: "true"
       CCACHE_IS_KERNEL_COMPILING: "true"
@@ -96,17 +124,9 @@ jobs:
           fetch-depth: 1
 
       - name: Install build dependencies
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo apt-get -o Acquire::Retries=3 -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            git curl ca-certificates build-essential clang lld flex bison \
-            libelf-dev libssl-dev libncurses-dev zlib1g-dev lz4 \
-            libxml2-utils rsync unzip dwarves file python3 ccache jq bc dos2unix \
-            kmod libdw-dev elfutils pigz aria2 cpio python3-requests zip
-          sudo apt-get clean
-          mkdir -p "$CCACHE_DIR" "$LDCACHE_DIR"
+        uses: ./.github/actions/setup-build-env
+        with:
+          debug: ${{ inputs.debug || false }}
 
       - name: Validate and read matrix configuration
         id: config
@@ -334,7 +354,8 @@ jobs:
     name: Publish all supported OP13 variants
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release }}
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     env:
       GH_REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }}
@@ -342,32 +363,32 @@ jobs:
       RUN_NUMBER: ${{ github.run_number }}
     steps:
       - name: Download oos15-op13-6-6-30
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           name: op13-release-oos15-op13-6-6-30
           path: release-dist/oos15-op13-6-6-30
       - name: Download oos15-op13-cph-6-6-56
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           name: op13-release-oos15-op13-cph-6-6-56
           path: release-dist/oos15-op13-cph-6-6-56
       - name: Download oos15-op13-cph
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           name: op13-release-oos15-op13-cph
           path: release-dist/oos15-op13-cph
       - name: Download oos15-op13-pjz
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           name: op13-release-oos15-op13-pjz
           path: release-dist/oos15-op13-pjz
       - name: Download oos16-op13-global-6-6-118
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           name: op13-release-oos16-op13-global-6-6-118
           path: release-dist/oos16-op13-global-6-6-118
       - name: Download oos16-op13
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           name: op13-release-oos16-op13
           path: release-dist/oos16-op13

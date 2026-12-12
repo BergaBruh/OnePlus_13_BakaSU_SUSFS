@@ -1,0 +1,102 @@
+name: 'Setup Kernel Build Environment'
+description: 'Install only missing kernel build dependencies with fast Ubuntu-only apt settings and configure ccache/ldcache environment'
+
+inputs:
+  debug:
+    description: 'Enable debug logging (enables CCACHE_LOGFILE)'
+    required: false
+    default: 'false'
+  ccache_maxsize:
+    description: 'Maximum ccache size'
+    required: false
+    default: '5G'
+  install_system_clang:
+    description: 'Also install system clang and lld packages (normally unneeded when ZyC or prebuilt Clang is used)'
+    required: false
+    default: 'false'
+  configure_ccache:
+    description: 'Export default CCACHE_* and LDCACHE_DIR environment variables'
+    required: false
+    default: 'true'
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Install missing build dependencies and configure cache environment
+      shell: bash
+      env:
+        DEBUG_MODE: ${{ inputs.debug }}
+        CCACHE_MAXSIZE_INPUT: ${{ inputs.ccache_maxsize }}
+        INSTALL_SYSTEM_CLANG: ${{ inputs.install_system_clang }}
+        CONFIGURE_CCACHE: ${{ inputs.configure_ccache }}
+      run: |
+        set -euo pipefail
+        echo "::group::Install missing build dependencies"
+
+        required_packages=(
+          git curl ca-certificates build-essential flex bison
+          libelf-dev libssl-dev libncurses-dev zlib1g-dev lz4
+          libxml2-utils rsync unzip zip dwarves file python3 ccache jq bc dos2unix
+          kmod libdw-dev elfutils pigz aria2 cpio zstd
+        )
+        if [ "$INSTALL_SYSTEM_CLANG" = "true" ]; then
+          required_packages+=(clang lld)
+        fi
+
+        missing_packages=()
+        for pkg in "${required_packages[@]}"; do
+          if ! dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null | grep -qx 'install ok installed'; then
+            missing_packages+=("$pkg")
+          fi
+        done
+
+        if [ "${#missing_packages[@]}" -gt 0 ]; then
+          echo "Installing ${#missing_packages[@]} missing package(s): ${missing_packages[*]}"
+          sudo apt-get -o Acquire::Retries=3 -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            -o Dpkg::Options::=--force-unsafe-io \
+            -o Dpkg::Options::=--force-confdef \
+            -o Dpkg::Options::=--force-confold \
+            "${missing_packages[@]}"
+          sudo apt-get clean
+        else
+          echo "✅ All required build dependencies are already installed"
+        fi
+
+        ccache_dir="${CCACHE_DIR:-$GITHUB_WORKSPACE/.ccache}"
+        ldcache_dir="${LDCACHE_DIR:-$GITHUB_WORKSPACE/.ldcache}"
+        mkdir -p "$ccache_dir" "$ldcache_dir"
+
+        if [ "$CONFIGURE_CCACHE" = "true" ]; then
+          {
+            echo "CCACHE_DIR=$ccache_dir"
+            echo "LDCACHE_DIR=$ldcache_dir"
+            echo "CCACHE_MAXSIZE=${CCACHE_MAXSIZE:-$CCACHE_MAXSIZE_INPUT}"
+            echo "CCACHE_BASEDIR=${CCACHE_BASEDIR:-$GITHUB_WORKSPACE}"
+            echo "CCACHE_COMPILERCHECK=${CCACHE_COMPILERCHECK:-content}"
+            echo "CCACHE_NOHASHDIR=${CCACHE_NOHASHDIR:-true}"
+            echo "CCACHE_IGNOREOPTIONS=${CCACHE_IGNOREOPTIONS:---sysroot*}"
+            echo "CCACHE_COMPRESSION=${CCACHE_COMPRESSION:-true}"
+            echo "CCACHE_COMPRESSION_LEVEL=${CCACHE_COMPRESSION_LEVEL:-3}"
+            echo "CCACHE_DIRECT=${CCACHE_DIRECT:-true}"
+            echo "CCACHE_FILE_CLONE=${CCACHE_FILE_CLONE:-true}"
+            echo "CCACHE_INODE_CACHE=${CCACHE_INODE_CACHE:-true}"
+            echo "CCACHE_IS_KERNEL_COMPILING=${CCACHE_IS_KERNEL_COMPILING:-true}"
+            echo "CCACHE_UMASK=${CCACHE_UMASK:-002}"
+            echo "CCACHE_SLOPPINESS=${CCACHE_SLOPPINESS:-file_macro,time_macros,include_file_mtime,include_file_ctime,pch_defines,system_headers,locale}"
+            if [ "$DEBUG_MODE" = "true" ]; then
+              echo "CCACHE_LOGFILE=${CCACHE_LOGFILE:-$GITHUB_WORKSPACE/ccache.log}"
+            else
+              echo "CCACHE_LOGFILE="
+            fi
+          } >> "$GITHUB_ENV"
+
+          if command -v ccache >/dev/null 2>&1; then
+            if ccache -p 2>/dev/null | grep -q 'depend_mode' || ccache --help 2>&1 | grep -q 'depend_mode'; then
+              echo "CCACHE_DEPEND=true" >> "$GITHUB_ENV"
+            fi
+            echo "ccache: $(ccache --version | head -n1)"
+          fi
+        fi
+
+        echo "::endgroup::"

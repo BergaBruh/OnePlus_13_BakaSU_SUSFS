@@ -14,13 +14,6 @@ expected_manifests=(
   "manifests/oos16/oneplus_13_6.6.89_w.xml"
   "manifests/oos16/oneplus_13_global_6.6.118_w.xml"
   "manifests/oos16/oneplus_13_w.xml"
-  "manifests/oos16/oneplus_13t_6.6.89_w.xml"
-  "manifests/oos16/oneplus_ace3_pro_6.1.118_w.xml"
-  "manifests/oos16/oneplus_ace5_pro_6.6.89_w.xml"
-  "manifests/oos16/oneplus_n6_w.xml"
-  "manifests/oos16/oneplus_nord_3_w.xml"
-  "manifests/oos16/oneplus_turbo_6v_6.1.118_w.xml"
-  "manifests/oos16/oneplus_turbo_6x_w.xml"
 )
 expected_configs=(
   "configs/coloros17/OP13-GLOBAL-EXPERIMENTAL-6.6.118.json"
@@ -42,7 +35,7 @@ mapfile -t actual_manifests < <(git -C "$repo_root" ls-files 'manifests/**/*.xml
 expected_manifest_list=$(printf '%s\n' "${expected_manifests[@]}")
 actual_manifest_list=$(printf '%s\n' "${actual_manifests[@]}")
 [[ "$actual_manifest_list" == "$expected_manifest_list" ]] ||
-  fail "tracked manifest inventory must be exactly the approved fifteen files"
+  fail "tracked manifest inventory must be exactly the approved eight OP13 files"
 
 mapfile -t actual_op13_configs < <(
   git -C "$repo_root" ls-files 'configs/oos15/*.json' 'configs/oos16/*.json' 'configs/coloros17/*.json' |

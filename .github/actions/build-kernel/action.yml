@@ -401,20 +401,102 @@ runs:
         echo "Creating folder for configuration: $CONFIG"
         mkdir -p "$CONFIG"
         echo "CONFIG=$CONFIG" >> "$GITHUB_ENV"
-        REPO="/usr/local/bin/repo"
-        if [ ! -x "$REPO" ]; then
-          curl -s https://storage.googleapis.com/git-repo-downloads/repo -o "$REPO"
-          chmod +x "$REPO"
-        fi
-        echo "REPO=$REPO" >> "$GITHUB_ENV"
 
-    - name: Optimize Global Git for Repo Tool
+        # Ensure cache directories always have sane defaults even for minimal callers
+        ccache_dir="${CCACHE_DIR:-$GITHUB_WORKSPACE/.ccache}"
+        ldcache_dir="${LDCACHE_DIR:-$GITHUB_WORKSPACE/.ldcache}"
+        mkdir -p "$ccache_dir" "$ldcache_dir"
+        echo "CCACHE_DIR=$ccache_dir" >> "$GITHUB_ENV"
+        echo "LDCACHE_DIR=$ldcache_dir" >> "$GITHUB_ENV"
+
+        if [ -n "${OP_ZYC_COMPILER:-}" ]; then
+          zyc_hash="$(printf '%s' "$OP_ZYC_COMPILER" | sha256sum | cut -c1-16)"
+          echo "ZYC_CACHE_KEY=zyc-clang-v1-$zyc_hash" >> "$GITHUB_ENV"
+        else
+          echo "ZYC_CACHE_KEY=" >> "$GITHUB_ENV"
+        fi
+
+    - name: Restore cached ZyC Clang
+      id: restore-zyc-clang
+      if: ${{ env.ZYC_CACHE_KEY != '' }}
+      uses: actions/cache/restore@v4
+      continue-on-error: true
+      with:
+        path: ${{ env.CONFIG }}/compiler/zyc
+        key: ${{ env.ZYC_CACHE_KEY }}
+
+    - name: Prepare ZyC Clang
+      if: ${{ env.OP_ZYC_COMPILER != '' }}
       shell: bash
       run: |
         set -euo pipefail
-        git config --global feature.manyFiles true
-        git config --global core.fsmonitor true
-        git config --global pack.sparse true
+        echo "::group::Prepare ZyC Clang"
+        ZYC_DIR="$GITHUB_WORKSPACE/$CONFIG/compiler/zyc"
+        mkdir -p "$ZYC_DIR"
+
+        if [ -x "$ZYC_DIR/bin/clang" ]; then
+          echo "✅ Restored ZyC Clang from cache: $ZYC_DIR/bin/clang"
+          echo "ZYC_CLANG_READY=true" >> "$GITHUB_ENV"
+          echo "::endgroup::"
+          exit 0
+        fi
+
+        TEMP_TAR="$(mktemp "${RUNNER_TEMP:-/tmp}/zyc-clang.XXXXXX.tar.gz")"
+        trap 'rm -f "$TEMP_TAR" "${TEMP_TAR}.aria2"' EXIT
+
+        echo "Downloading ZyC Clang: $OP_ZYC_COMPILER"
+        download_success=false
+        for attempt in 1 2 3 4 5; do
+          echo "Download attempt $attempt/5..."
+          if [ "$attempt" -le 3 ] && command -v aria2c >/dev/null 2>&1; then
+            if aria2c -x16 -s16 -k1M --file-allocation=none --allow-overwrite=true \
+              --connect-timeout=30 --timeout=120 --retry-wait=5 --max-tries=3 \
+              --console-log-level=error --summary-interval=0 \
+              -d "$(dirname "$TEMP_TAR")" -o "$(basename "$TEMP_TAR")" "$OP_ZYC_COMPILER" && [ -s "$TEMP_TAR" ]; then
+              download_success=true
+              break
+            fi
+          fi
+          if curl -L --fail --retry 3 --retry-delay 5 --connect-timeout 30 --max-time 300 -o "$TEMP_TAR" "$OP_ZYC_COMPILER" && [ -s "$TEMP_TAR" ]; then
+            download_success=true
+            break
+          fi
+          rm -f "$TEMP_TAR" "${TEMP_TAR}.aria2"
+          if [ "$attempt" -lt 5 ]; then
+            sleep $((attempt * 4))
+          fi
+        done
+
+        if [ "$download_success" = true ]; then
+          echo "Extracting ZyC Clang to $ZYC_DIR..."
+          if command -v pigz >/dev/null 2>&1; then
+            tar -I "pigz -p $(nproc --all) -b 256" --no-same-owner -xf "$TEMP_TAR" -C "$ZYC_DIR" 2>/dev/null || \
+              tar --no-same-owner -xzf "$TEMP_TAR" -C "$ZYC_DIR" 2>/dev/null || true
+          else
+            tar --no-same-owner -xzf "$TEMP_TAR" -C "$ZYC_DIR" 2>/dev/null || true
+          fi
+          # Only re-extract if the first pass failed to materialize bin/clang (symlink ordering edge case)
+          if [ ! -x "$ZYC_DIR/bin/clang" ]; then
+            tar --no-same-owner -xzf "$TEMP_TAR" -C "$ZYC_DIR" 2>/dev/null || true
+          fi
+        fi
+
+        if [ -x "$ZYC_DIR/bin/clang" ]; then
+          echo "✅ ZyC Clang ready: $ZYC_DIR/bin/clang (skipping prebuilt CodeLinaro Clang sync)"
+          echo "ZYC_CLANG_READY=true" >> "$GITHUB_ENV"
+        else
+          echo "::warning::ZyC Clang could not be prepared; will fall back to manifest prebuilt Clang"
+          echo "ZYC_CLANG_READY=false" >> "$GITHUB_ENV"
+        fi
+        echo "::endgroup::"
+
+    - name: Save cached ZyC Clang
+      if: ${{ env.ZYC_CACHE_KEY != '' && env.ZYC_CLANG_READY == 'true' && steps.restore-zyc-clang.outputs.cache-hit != 'true' }}
+      uses: actions/cache/save@v4
+      continue-on-error: true
+      with:
+        path: ${{ env.CONFIG }}/compiler/zyc
+        key: ${{ env.ZYC_CACHE_KEY }}
 
     - name: Sync Kernel Source
       id: sync-kernel-source
@@ -423,6 +505,8 @@ runs:
         source_location: ${{ env.CONFIG }}
         github_token: ${{ inputs.github_token }}
         debug: ${{ inputs.debug }}
+        skip_prebuilt_clang: ${{ env.ZYC_CLANG_READY == 'true' }}
+        skip_rust_toolchains: ${{ env.OP_RUST_BUILD != 'true' }}
 
     - name: Set Dir Paths
       shell: bash
@@ -556,58 +640,60 @@ runs:
         
         if [ -n "$OP_ZYC_COMPILER" ]; then
           # Priority 1: User explicitly wants ZyC compiler
-          echo "OP_ZYC_COMPILER detected as download link: $OP_ZYC_COMPILER"
-          
           ZYC_DIR="$CONFIG_FOLDER/compiler/zyc"
-          TEMP_TAR="$CONFIG_FOLDER/compiler.tar.gz"
-          mkdir -p "$ZYC_DIR"
-          
-          echo "Downloading ZyC Clang from link..."
-          
-          max_retries=5
-          attempt=1
-          download_success=false
-          
-          while [ $attempt -le $max_retries ]; do
-            echo "Download attempt $attempt/$max_retries..."
-            
-            if curl -L --fail --retry 3 --retry-delay 5 --connect-timeout 60 -o "$TEMP_TAR" "$OP_ZYC_COMPILER"; then
+          if [ -x "$ZYC_DIR/bin/clang" ]; then
+            CLANG_BIN="$ZYC_DIR/bin"
+            CLANG_FOUND=true
+            echo "✅ Reusing prepared ZyC Clang: $CLANG_BIN/clang"
+          else
+            echo "OP_ZYC_COMPILER detected as download link: $OP_ZYC_COMPILER"
+            TEMP_TAR="$CONFIG_FOLDER/compiler.tar.gz"
+            mkdir -p "$ZYC_DIR"
+            echo "Downloading ZyC Clang from link..."
+
+            max_retries=5
+            attempt=1
+            download_success=false
+
+            while [ $attempt -le $max_retries ]; do
+              echo "Download attempt $attempt/$max_retries..."
+              if curl -L --fail --retry 3 --retry-delay 5 --connect-timeout 60 -o "$TEMP_TAR" "$OP_ZYC_COMPILER"; then
                 echo "Download successful."
                 download_success=true
                 break
-            else
+              else
                 echo "Download failed (attempt $attempt)."
                 rm -f "$TEMP_TAR" 2>/dev/null
                 if [ $attempt -eq $max_retries ]; then
-                    echo "Error: Failed to download ZyC Clang after $max_retries attempts."
-                    break
+                  echo "Error: Failed to download ZyC Clang after $max_retries attempts."
+                  break
                 fi
                 attempt=$((attempt + 1))
                 sleep 8
-            fi
-          done
-        
-          if [ "$download_success" = true ]; then
-            # Extract
-            echo "Extracting to $ZYC_DIR ..."
-            if tar -xzf "$TEMP_TAR" -C "$ZYC_DIR" 2>/dev/null; then
-              # Symlink extraction fix
-              tar -xzf "$TEMP_TAR" -C "$ZYC_DIR" 2>/dev/null || true
-              # Cleanup
-              rm -f "$TEMP_TAR"
-              
-              # Verify clang exists
-              if [ -x "$ZYC_DIR/bin/clang" ]; then
-                  CLANG_BIN="$ZYC_DIR/bin"
-                  CLANG_FOUND=true
-                  echo "ZyC Clang successfully downloaded and extracted."
-                  echo "Using: $CLANG_BIN/clang"
-              else
-                  echo "Warning: Extraction done, but clang binary not found at $ZYC_DIR/bin/clang"
               fi
-            else
-                echo "Error: Failed to extract the tar.gz file."
-                rm -f "$TEMP_TAR"
+            done
+
+            if [ "$download_success" = true ]; then
+              echo "Extracting to $ZYC_DIR ..."
+              if command -v pigz >/dev/null 2>&1; then
+                tar -I "pigz -p $(nproc --all) -b 256" --no-same-owner -xf "$TEMP_TAR" -C "$ZYC_DIR" 2>/dev/null || \
+                  tar --no-same-owner -xzf "$TEMP_TAR" -C "$ZYC_DIR" 2>/dev/null || true
+              else
+                tar --no-same-owner -xzf "$TEMP_TAR" -C "$ZYC_DIR" 2>/dev/null || true
+              fi
+              if [ ! -x "$ZYC_DIR/bin/clang" ]; then
+                tar --no-same-owner -xzf "$TEMP_TAR" -C "$ZYC_DIR" 2>/dev/null || true
+              fi
+              rm -f "$TEMP_TAR"
+
+              if [ -x "$ZYC_DIR/bin/clang" ]; then
+                CLANG_BIN="$ZYC_DIR/bin"
+                CLANG_FOUND=true
+                echo "ZyC Clang successfully downloaded and extracted."
+                echo "Using: $CLANG_BIN/clang"
+              else
+                echo "Warning: Extraction done, but clang binary not found at $ZYC_DIR/bin/clang"
+              fi
             fi
           fi
         
@@ -634,11 +720,18 @@ runs:
           done
         fi
         
-        if [ "$CLANG_FOUND" = false ] && command -v clang >/dev/null 2>&1; then
-          # Priority 4: Fallback to system-installed clang
-          CLANG_BIN="$(dirname "$(command -v clang)")"
-          CLANG_FOUND=true
-          echo "Using system clang."
+        if [ "$CLANG_FOUND" = false ]; then
+          # Priority 4: Fallback to system-installed clang/lld (install on demand if omitted)
+          if ! command -v clang >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1; then
+            echo "Installing system clang/lld fallback on demand..."
+            sudo apt-get -o Acquire::Retries=3 -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 update -qq
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends clang lld
+          fi
+          if command -v clang >/dev/null 2>&1; then
+            CLANG_BIN="$(dirname "$(command -v clang)")"
+            CLANG_FOUND=true
+            echo "Using system clang."
+          fi
         fi
         
         [ "$CLANG_FOUND" = true ] || { echo "::error::No clang toolchain found"; exit 1; }
@@ -780,47 +873,76 @@ runs:
 
     - name: Restore LTO LD cache
       id: restore-lto-ld-cache
-      uses: ./action-source/.github/actions/cache/restore
+      uses: actions/cache/restore@v4
       continue-on-error: true
-      if: ${{ (inputs.clean == false && env.OP_LTO != 'none') || (inputs.clean == 'false' && env.OP_LTO != 'none') }}
+      if: ${{ (inputs.clean == false || inputs.clean == 'false') && env.OP_LTO == 'thin' && env.LDCACHE_DIR != '' }}
       with:
-        cache_path: ${{ env.LDCACHE_DIR }}
-        cache_key: ${{ inputs.ksu_type }}-v3-LTO-${{ env.OP_MODEL }}-${{ env.OP_OS_VERSION }}-${{ env.KERNEL_FULL_VER }}-${{ env.CLANG_VERSION_SHORT }}
-        cache_bucket: "lto-cache"
-        debug: ${{ inputs.debug }}
-        restore_keys: |
-          ${{ inputs.ksu_type }}-v3-LTO-${{ env.OP_MODEL }}-${{ env.OP_OS_VERSION }}-${{ env.KERNEL_FULL_VER }}-
-          ${{ inputs.ksu_type }}-v3-LTO-${{ env.OP_MODEL }}-${{ env.OP_OS_VERSION }}-
+        path: ${{ env.LDCACHE_DIR }}
+        key: lto-v4-${{ inputs.ksu_type }}-${{ env.OP_MODEL }}-${{ env.OP_OS_VERSION }}-${{ env.KERNEL_FULL_VER }}-${{ env.CLANG_VERSION_SHORT }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: |
+          lto-v4-${{ inputs.ksu_type }}-${{ env.OP_MODEL }}-${{ env.OP_OS_VERSION }}-${{ env.KERNEL_FULL_VER }}-${{ env.CLANG_VERSION_SHORT }}-
+          lto-v4-${{ inputs.ksu_type }}-${{ env.OP_MODEL }}-${{ env.OP_OS_VERSION }}-
+
     - name: Check and Prepare Caches
       shell: bash
       run: |
         echo "::group::Check ccache"
         set -euo pipefail
-        
+
         echo "/usr/lib/ccache" >> $GITHUB_PATH
-        
+
+        # Ensure optimal ccache defaults even when invoked by minimal workflows
+        export CCACHE_DIR="${CCACHE_DIR:-$GITHUB_WORKSPACE/.ccache}"
+        mkdir -p "$CCACHE_DIR" "${LDCACHE_DIR:-$GITHUB_WORKSPACE/.ldcache}"
+        {
+          echo "CCACHE_DIR=$CCACHE_DIR"
+          echo "CCACHE_MAXSIZE=${CCACHE_MAXSIZE:-5G}"
+          echo "CCACHE_BASEDIR=${CCACHE_BASEDIR:-$GITHUB_WORKSPACE}"
+          echo "CCACHE_COMPILERCHECK=${CCACHE_COMPILERCHECK:-content}"
+          echo "CCACHE_NOHASHDIR=${CCACHE_NOHASHDIR:-true}"
+          echo "CCACHE_COMPRESSION=${CCACHE_COMPRESSION:-true}"
+          echo "CCACHE_COMPRESSION_LEVEL=${CCACHE_COMPRESSION_LEVEL:-3}"
+          echo "CCACHE_DIRECT=${CCACHE_DIRECT:-true}"
+          echo "CCACHE_FILE_CLONE=${CCACHE_FILE_CLONE:-true}"
+          echo "CCACHE_INODE_CACHE=${CCACHE_INODE_CACHE:-true}"
+          echo "CCACHE_SLOPPINESS=${CCACHE_SLOPPINESS:-file_macro,time_macros,include_file_mtime,include_file_ctime,pch_defines,system_headers,locale}"
+          if [ "${{ inputs.debug }}" = "true" ]; then
+            echo "CCACHE_LOGFILE=${CCACHE_LOGFILE:-$GITHUB_WORKSPACE/ccache.log}"
+          else
+            # Disable per-invocation trace logging in non-debug builds to avoid lock/I/O overhead
+            echo "CCACHE_LOGFILE="
+          fi
+        } >> "$GITHUB_ENV"
+        if [ "${{ inputs.debug }}" != "true" ]; then
+          unset CCACHE_LOGFILE || true
+        fi
+        if ccache -p 2>/dev/null | grep -q 'depend_mode' || ccache --help 2>&1 | grep -q 'depend_mode'; then
+          export CCACHE_DEPEND=true
+          echo "CCACHE_DEPEND=true" >> "$GITHUB_ENV"
+        fi
+
         echo "Resetting ccache extra files hash inputs"
         ccache --set-config=extra_files_to_hash=""
 
         echo "Current ccache configuration:"
         ccache -p
-        
-        if [ -d "$CCACHE_DIR" ] && find "$CCACHE_DIR" -maxdepth 2 -type f -print -quit 2>/dev/null | grep -q .; then
+
+        if [ -d "$CCACHE_DIR" ] && find "$CCACHE_DIR" -maxdepth 2 -type f ! -name 'ccache.conf' -print -quit 2>/dev/null | grep -q .; then
           echo "✅ Restored cache found"
           echo ""
           echo "Pre-build cache statistics:"
           ccache -s | head -n 20
-          
-          echo "Updating atime to achive cache eviction"
-          find ${{ env.CCACHE_DIR }} -type f -exec touch -t $(date -d "1 day ago" +%Y%m%d%H%M) {} +
+
+          echo "Updating mtime to achieve cache eviction"
+          find "$CCACHE_DIR" -type f ! -name 'ccache.conf' ! -name '*.log' -exec touch -t "$(date -d "1 day ago" +%Y%m%d%H%M)" {} +
         else
           echo "⚠️ No existing cache - building from scratch"
           echo "Cache will be populated for future builds"
         fi
-        
+
         ccache -z
         rm -f "$CCACHE_DIR/ccache.log"
-        
+
         # Blacklist Risky files from ccache
         sed -i '1i // CI_RUN_ID: ${{ github.run_id }}' "$COMMON_KERNEL_FOLDER/kernel/configs.c"
         sed -i '1i // ccache:disable' "$COMMON_KERNEL_FOLDER/kernel/configs.c"
@@ -936,7 +1058,7 @@ runs:
           local attempt=1
           
           # Build git clone args
-          local clone_args=(--branch "$branch")
+          local clone_args=(--branch "$branch" --single-branch --no-tags)
           if [ "$depth" != "0" ] && [ -n "$depth" ]; then
             clone_args+=(--depth "$depth")
           fi
@@ -982,8 +1104,10 @@ runs:
           return 1
         }
         
-        retry_clone "https://github.com/WildKernels/kernel_patches.git" "main" "1"
-        
+        retry_clone "https://github.com/WildKernels/kernel_patches.git" "main" "1" &
+        patches_pid=$!
+
+        susfs_rc=0
         if [ "${{ env.OP_SUSFS }}" = true ]; then
           susfs_repo="https://gitlab.com/simonpunk/susfs4ksu.git"
           if [[ "$SUSFS_BRANCH" =~ ^[0-9a-f]{40}$ ]]; then
@@ -992,16 +1116,27 @@ runs:
             susfs_commit_sha="$(git ls-remote "$susfs_repo" "refs/heads/$SUSFS_BRANCH" | awk 'NR == 1 { print $1 }')"
           fi
           [[ "$susfs_commit_sha" =~ ^[0-9a-f]{40}$ ]] || {
+            wait "$patches_pid" || true
             echo "::error::Could not resolve SUSFS ref '$SUSFS_BRANCH' to an immutable commit SHA"
             exit 1
           }
           echo "Using SUSFS $SUSFS_BRANCH at $susfs_commit_sha"
           if ! retry_fetch_archive "$susfs_repo" "$susfs_commit_sha"; then
-            echo "::error::Failed to fetch the pinned SUSFS source via Git and archive"
-            exit 1
+            susfs_rc=1
+          else
+            echo "SUSFS_COMMIT_SHA=$susfs_commit_sha" >> $GITHUB_ENV
           fi
-          echo "SUSFS_COMMIT_SHA=$susfs_commit_sha" >> $GITHUB_ENV
+        fi
 
+        patches_rc=0
+        wait "$patches_pid" || patches_rc=$?
+        if [ "$patches_rc" -ne 0 ]; then
+          echo "::error::Failed to clone WildKernels/kernel_patches"
+          exit 1
+        fi
+        if [ "$susfs_rc" -ne 0 ]; then
+          echo "::error::Failed to fetch the pinned SUSFS source via Git and archive"
+          exit 1
         fi
         echo "✅ Dependencies cloned"
         echo "::endgroup::"
@@ -2389,10 +2524,18 @@ runs:
     - name: Save Build Metadata
       id: save_metadata
       shell: bash
+      env:
+        BUILD_TIMESTAMP_INPUT: ${{ inputs.build_timestamp }}
       run: |
         set -euo pipefail
         echo "Save Build Metadata"
         cd "$ARTIFACTS_FOLDER"
+        if [ -n "$BUILD_TIMESTAMP_INPUT" ]; then
+          EFFECTIVE_BUILD_TIMESTAMP="$BUILD_TIMESTAMP_INPUT"
+        else
+          EFFECTIVE_BUILD_TIMESTAMP="$(date -u)"
+        fi
+        echo "EFFECTIVE_BUILD_TIMESTAMP=$EFFECTIVE_BUILD_TIMESTAMP" >> "$GITHUB_ENV"
         echo "kernel_version=${{ env.KERNEL_FULL_VER }}" >> "$GITHUB_OUTPUT"
         echo "ksu_version=${KSUVER:-unknown}" >> "$GITHUB_OUTPUT"
         echo "ksu_commit_sha=${KSU_COMMIT_SHA:-unknown}" >> "$GITHUB_OUTPUT"
@@ -2484,11 +2627,36 @@ runs:
         source "$KERNEL_PLATFORM_FOLDER/build/kernel/_setup_env.sh" 2>/dev/null || true
         set -u
         
-        echo '#!/bin/bash' > "$COMMON_KERNEL_FOLDER/ld-wrapper"
-        echo 'ld.lld "$@" --thinlto-jobs=$(nproc --all)' >> "$COMMON_KERNEL_FOLDER/ld-wrapper"
+        cat > "$COMMON_KERNEL_FOLDER/ld-wrapper" <<'LDWRAP'
+        #!/bin/bash
+        for arg in "$@"; do
+          case "$arg" in
+            --version|-v|-V|--help) exec ld.lld "$@" ;;
+          esac
+        done
+        extra_args=("--thinlto-jobs=$(nproc --all)")
+        if [ "${OP_LTO:-}" = "thin" ] && [ -n "${LDCACHE_DIR:-}" ]; then
+          is_relocatable=0
+          has_cache_dir=0
+          for arg in "$@"; do
+            case "$arg" in
+              -r|--relocatable) is_relocatable=1 ;;
+              --thinlto-cache-dir|--thinlto-cache-dir=*) has_cache_dir=1 ;;
+            esac
+          done
+          if [ "$is_relocatable" -eq 0 ] && [ "$has_cache_dir" -eq 0 ]; then
+            mkdir -p "$LDCACHE_DIR"
+            extra_args+=(
+              "--thinlto-cache-dir=$LDCACHE_DIR"
+              "--thinlto-cache-policy=prune_interval=0s:cache_size_bytes=536870912:cache_size_files=20000"
+            )
+          fi
+        fi
+        exec ld.lld "$@" "${extra_args[@]}"
+        LDWRAP
         chmod +x "$COMMON_KERNEL_FOLDER/ld-wrapper"
         
-        KERNEL_BUILD_DATE=$(date -u)
+        KERNEL_BUILD_DATE="${EFFECTIVE_BUILD_TIMESTAMP:-$(date -u)}"
         export SOURCE_DATE_EPOCH=$COMMIT_TIMESTAMP
         if [ -n "${{ inputs.build_timestamp }}" ]; then
           export KBUILD_BUILD_TIMESTAMP="${{ inputs.build_timestamp }}"
@@ -2509,6 +2677,9 @@ runs:
         export CXX="ccache clang++"
         export HOSTCC="ccache clang"
         export HOSTCXX="ccache clang++"
+        if [ -z "${CCACHE_LOGFILE:-}" ]; then
+          unset CCACHE_LOGFILE
+        fi
         
         if [ "${{ inputs.clean }}" = "false" ]; then
           echo "🚀 ccache-accelerated build"
@@ -2658,14 +2829,11 @@ runs:
         echo "  Base: $CCACHE_BASEDIR"
         echo "  Max size: $CCACHE_MAXSIZE"
         echo "  Compression: zstd level 3"
-        echo "  Features: readonly_direct, file_clone, inode_cache, depend"
-        echo "============================================"
-
-        if [ ! -d "$CCACHE_DIR" ] || [ -z "$(find "$CCACHE_DIR" -maxdepth 2 -type f -print -quit 2>/dev/null)" ]; then
-          echo "🔥 Priming cache with header preprocessing..."
-          make LD="$COMMON_KERNEL_FOLDER/ld-wrapper" HOSTLD="$COMMON_KERNEL_FOLDER/ld-wrapper" -C "$COMMON_KERNEL_FOLDER" O="$OUT" headers_install prepare 2>&1 | head -n 20 || true
-          echo ""
+        echo "  Features: direct, file_clone, inode_cache, depend=${CCACHE_DEPEND:-false}"
+        if [ "${OP_LTO:-}" = "thin" ] && [ -n "${LDCACHE_DIR:-}" ]; then
+          echo "ThinLTO cache: ENABLED ($LDCACHE_DIR)"
         fi
+        echo "============================================"
         
         BUILD_START=$(date +%s)
         set -o pipefail
@@ -2735,18 +2903,18 @@ runs:
         echo "Perform ccache eviction!"
         # 0.5 days = 12 Hrs. Delete cache unused in 12 hrs. 12 hrs is considered for safety.
         # Yes. ccache uses mtime as a store of time due to cross compatibility with different OS.
-        find "$CCACHE_DIR" -type f -mtime +0.5 -delete
+        find "$CCACHE_DIR" -type f ! -name 'ccache.conf' -mtime +0.5 -delete
+        # Remove any stale ccache log inside CCACHE_DIR so logs never bloat the saved cache
+        rm -f "$CCACHE_DIR/ccache.log"
         # Remove empty layout subdirectories
         find "$CCACHE_DIR" -type d -empty -delete
 
-        cp "${{ env.CCACHE_LOGFILE }}" "$CCACHE_DIR"
-        
         if [ "${{ inputs.debug }}" == "true" ]; then
-          if [ -f "${{ env.CCACHE_LOGFILE }}" ]; then
+          if [ -n "${CCACHE_LOGFILE:-}" ] && [ -f "${CCACHE_LOGFILE}" ]; then
             echo "Rename ccache log"
-            LOG_DIR=$(dirname "${{ env.CCACHE_LOGFILE }}")
+            LOG_DIR=$(dirname "${CCACHE_LOGFILE}")
             NEW_LOG_NAME="${{ env.OP_MODEL }}_${{ env.OP_OS_VERSION }}_${{ env.KERNEL_FULL_VER }}_ccache.log"
-            mv "${{ env.CCACHE_LOGFILE }}" "$LOG_DIR/$NEW_LOG_NAME"
+            mv "${CCACHE_LOGFILE}" "$LOG_DIR/$NEW_LOG_NAME"
             echo "CCACHE_LOGFILE=$LOG_DIR/$NEW_LOG_NAME" >> $GITHUB_ENV
           else
             echo "⚠ ccache log not found, skipping rename."
@@ -3050,8 +3218,8 @@ runs:
       with:
         name: ${{ env.DEBUG_ZIP_NAME }}
         path: ${{ env.DEBUG_ARTIFACTS_FOLDER }}
-        compression-level: 9
-        retention-days: 90
+        compression-level: 3
+        retention-days: 14
 
     - name: Upload Artifacts
       if: success() && steps.create_zip.conclusion == 'success' && inputs.upload_final_zip == 'true'
@@ -3064,22 +3232,30 @@ runs:
         retention-days: ${{ inputs.artifact_retention_days }}
 
     - name: Upload ccache log
-      if: success() && inputs.debug == 'true' && steps.build_kernel_step.conclusion == 'success'
+      if: success() && inputs.debug == 'true' && steps.build_kernel_step.conclusion == 'success' && env.CCACHE_LOGFILE != ''
       uses: actions/upload-artifact@v7
       with:
         name: "${{ env.OP_MODEL }}_${{ env.OP_OS_VERSION }}_${{ env.KERNEL_FULL_VER }}_ccache.log"
         path: ${{ env.CCACHE_LOGFILE }}
         archive: false
         compression-level: 0
-        retention-days: 90
+        retention-days: 14
+        if-no-files-found: warn
 
     - name: Prune ccache before saving
       if: always() && steps.build_kernel_step.conclusion == 'success'
       shell: bash
       run: |
         set -euo pipefail
+        rm -f "${CCACHE_DIR}/ccache.log"
         ccache --cleanup
         ccache --show-stats
+        if [ "${OP_LTO:-}" = "thin" ] && [ -n "${LDCACHE_DIR:-}" ] && find "$LDCACHE_DIR" -maxdepth 2 -type f -print -quit 2>/dev/null | grep -q .; then
+          echo "LDCACHE_HAS_FILES=true" >> "$GITHUB_ENV"
+          echo "ThinLTO cache size: $(du -sh "$LDCACHE_DIR" | awk '{print $1}')"
+        else
+          echo "LDCACHE_HAS_FILES=false" >> "$GITHUB_ENV"
+        fi
 
     - name: Save ccache cache
       if: always() && steps.build_kernel_step.conclusion == 'success'
@@ -3088,3 +3264,11 @@ runs:
       with:
         path: ${{ env.CCACHE_DIR }}
         key: ccache-v4-${{ inputs.ksu_type }}-${{ env.OP_MODEL }}-${{ env.OP_OS_VERSION }}-${{ env.KERNEL_FULL_VER }}-${{ env.CLANG_VERSION_SHORT }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+    - name: Save LTO LD cache
+      if: always() && steps.build_kernel_step.conclusion == 'success' && env.OP_LTO == 'thin' && env.LDCACHE_HAS_FILES == 'true'
+      uses: actions/cache/save@v4
+      continue-on-error: true
+      with:
+        path: ${{ env.LDCACHE_DIR }}
+        key: lto-v4-${{ inputs.ksu_type }}-${{ env.OP_MODEL }}-${{ env.OP_OS_VERSION }}-${{ env.KERNEL_FULL_VER }}-${{ env.CLANG_VERSION_SHORT }}-${{ github.run_id }}-${{ github.run_attempt }}

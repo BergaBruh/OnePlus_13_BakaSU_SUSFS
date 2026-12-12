@@ -13,17 +13,27 @@ inputs:
     required: false
     type: boolean
     default: false
+  skip_prebuilt_clang:
+    description: 'Skip syncing prebuilt clang/host/linux-x86 when an external compiler such as OP_ZYC_COMPILER is already ready'
+    required: false
+    default: 'false'
+  skip_rust_toolchains:
+    description: 'Skip syncing prebuilts/rust and prebuilts/clang-tools when Rust build is disabled'
+    required: false
+    default: 'false'
 
 runs:
   using: 'composite'
   steps:
     - name: Download and Prepare Manifest
+      id: manifest
       shell: bash
       working-directory: ${{ inputs.source_location }}
       run: |
         # Download and Prepare Manifest
+        set -euo pipefail
         if [[ "$OP_MANIFEST" == https://* ]]; then
-          curl --fail --show-error --location --proto '=https' "$OP_MANIFEST" -o manifest.xml
+          curl --fail --show-error --location --proto '=https' --retry 3 --retry-delay 3 "$OP_MANIFEST" -o manifest.xml
         elif [[ "$OP_BRANCH" == wild/* ]]; then
           case "$OP_OS_VERSION" in
             OOS[0-9]*)
@@ -44,8 +54,42 @@ runs:
           }
           cp "$manifest_path" manifest.xml
         else
-          curl --fail --show-error --location --proto '=https' "https://raw.githubusercontent.com/OnePlusOSS/kernel_manifest/refs/heads/$OP_BRANCH/$OP_MANIFEST" -o manifest.xml
+          curl --fail --show-error --location --proto '=https' --retry 3 --retry-delay 3 \
+            "https://raw.githubusercontent.com/OnePlusOSS/kernel_manifest/refs/heads/$OP_BRANCH/$OP_MANIFEST" -o manifest.xml
         fi
+
+        python3 - <<'PY'
+        import os
+        import re
+        import xml.etree.ElementTree as ET
+
+        root = ET.parse("manifest.xml").getroot()
+        default = root.find("default")
+        def_rev = default.get("revision") if default is not None else ""
+        bt_rev = ""
+        bt_path = ""
+        for project in root.findall("project"):
+            name = project.get("name", "")
+            if "kernel/prebuilts/build-tools" in name:
+                rev = project.get("revision", def_rev) or ""
+                path = project.get("path", name) or ""
+                if re.fullmatch(r"[0-9a-f]{40}", rev) and path and ".." not in path and not path.startswith("/"):
+                    bt_rev = rev
+                    bt_path = path
+                    break
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+            fh.write(f"build_tools_rev={bt_rev}\n")
+            fh.write(f"build_tools_path={bt_path}\n")
+        PY
+
+    - name: Restore cached kernel-build-tools
+      id: cache-build-tools
+      if: ${{ steps.manifest.outputs.build_tools_rev != '' && steps.manifest.outputs.build_tools_path != '' }}
+      uses: actions/cache/restore@v4
+      continue-on-error: true
+      with:
+        path: ${{ inputs.source_location }}/${{ steps.manifest.outputs.build_tools_path }}
+        key: kernel-build-tools-v1-${{ steps.manifest.outputs.build_tools_rev }}
 
     - name: Download Manifest Archives
       shell: python
@@ -53,21 +97,31 @@ runs:
         PYTHONUNBUFFERED: "1"
         GITHUB_TOKEN: ${{ inputs.github_token }}
         DEBUG: ${{ inputs.debug }}
+        SKIP_PREBUILT_CLANG: ${{ inputs.skip_prebuilt_clang }}
+        SKIP_RUST_TOOLCHAINS: ${{ inputs.skip_rust_toolchains }}
+        CACHE_BUILD_TOOLS_HIT: ${{ steps.cache-build-tools.outputs.cache-hit }}
+        CACHED_BUILD_TOOLS_PATH: ${{ steps.manifest.outputs.build_tools_path }}
       working-directory: ${{ inputs.source_location }}
       run: |
         # Download Manifest Archives
         import xml.etree.ElementTree as ET
         import subprocess
-        import os, shutil
+        import os
+        import re
+        import shlex
+        import shutil
+        import tempfile
         import time
         import glob
+        import json
+        import urllib.error
+        import urllib.request
         from pathlib import PurePosixPath
         from concurrent.futures import ThreadPoolExecutor
-        import requests
-        
-        MAX_WORKERS = (os.cpu_count() or 2) * 4
-        NPROC = int(subprocess.check_output("nproc", shell=True).strip())
+
+        NPROC = os.cpu_count() or 2
         TARGET_REPO = "${{ github.repository }}"
+        GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")
         ACTION_SOURCE = os.path.abspath(os.path.join(
             os.environ.get("GITHUB_ACTION_PATH", ""), "..", "..", ".."
         ))
@@ -79,32 +133,71 @@ runs:
             "AnyKernel3": "AnyKernel3"
         }
         DEBUG = os.environ.get("DEBUG", "false").lower() == "true"
+        SKIP_PREBUILT_CLANG = os.environ.get("SKIP_PREBUILT_CLANG", "false").lower() == "true"
+        SKIP_RUST_TOOLCHAINS = os.environ.get("SKIP_RUST_TOOLCHAINS", "false").lower() == "true"
+        CACHE_BUILD_TOOLS_HIT = os.environ.get("CACHE_BUILD_TOOLS_HIT", "false").lower() == "true"
+        CACHED_BUILD_TOOLS_PATH = os.environ.get("CACHED_BUILD_TOOLS_PATH", "")
         aria_quiet_flags = "--quiet --summary-interval=0" if not DEBUG else ""
-        
-        curl_headers = (
-            "-H 'Accept: */*' "
-            "-H 'Connection: keep-alive' "
-            "--tcp-fastopen"
-        )
-        
+
         aria2_headers = (
             "--header='Accept: */*' "
             "--header='Connection: keep-alive' "
         )
-        
+
         print("::group::Download Manifest Archives")
+
+        def choose_temp_root():
+            """Prefer /dev/shm when plenty of free RAM exists; otherwise use RUNNER_TEMP."""
+            try:
+                if os.path.isdir("/dev/shm") and shutil.disk_usage("/dev/shm").free > 3 * 1024 * 1024 * 1024:
+                    return "/dev/shm"
+            except OSError:
+                pass
+            return os.environ.get("RUNNER_TEMP") or tempfile.gettempdir()
+
+        def fetch_toolchain_cache_assets(target_repo, token):
+            """Fetch the toolchain-cache release asset list once instead of probing per project."""
+            if not target_repo:
+                return set()
+            url = f"https://api.github.com/repos/{target_repo}/releases/tags/toolchain-cache"
+            headers = {
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "OnePlus-Kernel-Sync",
+            }
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            req = urllib.request.Request(url, headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    assets = {
+                        asset.get("name", "")
+                        for asset in payload.get("assets", [])
+                        if asset.get("name")
+                    }
+                    if DEBUG:
+                        print(f"  [CACHE] Loaded {len(assets)} asset(s) from toolchain-cache release")
+                    return assets
+            except urllib.error.HTTPError as err:
+                if err.code != 404 and DEBUG:
+                    print(f"  [CACHE] toolchain-cache lookup HTTP {err.code}")
+                return set()
+            except Exception as err:
+                if DEBUG:
+                    print(f"  [CACHE] toolchain-cache lookup skipped: {err}")
+                return set()
 
         def stage_local_project_files(path, rev, children):
             """Stage manifest copy/link sources from the already checked-out action repo.
 
             The build action is itself checked out in ``action-source``.  Some
-            manifests use that repository only to copy a small packaging file;
-            downloading its complete archive in every matrix job is both
-            redundant and prone to GitHub archive throttling.  Read the exact
-            pinned blob from the local checkout instead, preserving the
-            manifest's revision semantics.
+            manifests use that repository (or its pre-rename alias) only to copy
+            a small packaging file; downloading its complete archive in every
+            matrix job is redundant and prone to GitHub archive throttling.
+            Read the exact pinned blob from the local checkout instead,
+            preserving the manifest's revision semantics.
             """
-            if not os.path.isdir(os.path.join(ACTION_SOURCE, ".git")):
+            if not children or not os.path.isdir(os.path.join(ACTION_SOURCE, ".git")):
                 return False
 
             staged = []
@@ -148,193 +241,268 @@ runs:
                     print(f"  [LOCAL] unable to stage pinned files: {error}")
                 return False
 
-            print(f"  [LOCAL] staged {len(staged)} pinned file(s) from {TARGET_REPO}@{rev[:12]}")
+            print(f"  [LOCAL] staged {len(staged)} pinned file(s) from local checkout @{rev[:12]}")
             return True
-        
-        def sync_project(task):
-            name, path, url, strip, rev = task
-            if path not in ["./", "."]:
-                os.makedirs(path, exist_ok=True)
-            
-            start_time = time.time()
-            MAX_ATTEMPTS = 3
-            for attempt in range(1, MAX_ATTEMPTS + 1):
-                shm_workspace = f"/dev/shm/sync_{hash(name) % 1000000}"
-                if os.path.exists(shm_workspace):
-                    shutil.rmtree(shm_workspace, ignore_errors=True)
-                os.makedirs(shm_workspace, exist_ok=True)
-                
-                print(f"Syncing: {name} -> {path}")
-                print(f"  [PENDING] {name}")
-                try:
-                    label = None
-                    for repo_key, type_label in TOOLCHAIN_MAP.items():
-                        if repo_key in name:
-                            label = type_label
-                            break
-                    
-                    found_in_cache = False
-                    if label:
-                        base_filename = f"{label}-{rev}.tar.gz"
-                        BASE_URL = f"https://github.com/{TARGET_REPO}/releases/download/toolchain-cache"
-                        
-                        check_single = f"curl -IsL {curl_headers} --retry 10 --connect-timeout 30 -o /dev/null -w '%{{http_code}}' {BASE_URL}/{base_filename}"
-                        if subprocess.check_output(check_single, shell=True).decode().strip() == "200":
-                            if DEBUG: print(f"  [CACHE] Downloading single file: {base_filename}")
-                            aria_cmd = f"aria2c -x16 -s16 -k1M -j16 --retry-wait=5 --max-tries=10 -d {shm_workspace} --file-allocation=none {aria_quiet_flags} {aria2_headers} -o {base_filename} {BASE_URL}/{base_filename}"
-                            subprocess.run(aria_cmd, shell=True, check=True, capture_output=not DEBUG)
-                            found_in_cache = True
-                        else:
-                            if DEBUG: print(f"  [CACHE] Single file not found, checking parts for {base_filename}...")
-                            parts_to_download = []
-                            for suffix in [f"a{c}" for c in "abcdefghijklmnopqrstuvwxyz"]:
-                                part_name = f"{base_filename}.part{suffix}"
-                                check_part = f"curl -IsL {curl_headers} --retry 10 --connect-timeout 30 -o /dev/null -w '%{{http_code}}' {BASE_URL}/{part_name}"
-                                if subprocess.check_output(check_part, shell=True).decode().strip() == "200":
-                                    parts_to_download.append(f"{BASE_URL}/{part_name}")
-                                else:
-                                    break
-                            
-                            if parts_to_download:
-                                if DEBUG: print(f"  [CACHE] Found {len(parts_to_download)} parts. Downloading...")
-                                
-                                input_file_path = f"{base_filename}.urls"
-                                with open(input_file_path, "w") as f:
-                                    for part_url in parts_to_download:
-                                        p_suffix = part_url.split('.part')[-1]
-                                        p_name = f"{base_filename}.part{p_suffix}"
-                                        f.write(f"{part_url}\n  out={p_name}\n")
-                                
-                                aria_bulk_cmd = (
-                                    f"aria2c -x16 -s16 -k1M -j16 --retry-wait=5 --max-tries=10 -d {shm_workspace} --file-allocation=none "
-                                    f"{aria_quiet_flags} {aria2_headers} "
-                                    f"--input-file={input_file_path}"
-                                )
-                                
-                                subprocess.run(aria_bulk_cmd, shell=True, check=True, capture_output=not DEBUG)
-                                os.remove(input_file_path)
-                                found_in_cache = True
-                            
-                        if not found_in_cache:
-                            print(f"::warning::Toolchain cache miss; downloading directly: {base_filename}")
-                    
-                    if found_in_cache:
-                        parts = sorted(glob.glob(os.path.join(shm_workspace, f"*.part*")))
-                        source = f"cat {' '.join(parts)} | " if parts else f"cat {os.path.join(shm_workspace, base_filename)} | "
-                        extract_cmd = f"{source} tar -I 'pigz -p {NPROC} -b 256' -x --record-size=1M --no-same-owner -C {path} {strip}"
-                        subprocess.run(extract_cmd, shell=True, check=True)
-                    else:
-                        direct_file = f"dynamic_file.tar.gz"
-                        archive_path = os.path.join(shm_workspace, direct_file)
-                        aria_cmd = f"aria2c -x16 -s16 -k1M -j16 --allow-overwrite=true --retry-wait=5 --max-tries=10 -d {shm_workspace} -o {direct_file} {aria_quiet_flags} {aria2_headers} '{url}'"
-                        if DEBUG: print(f"  [DIRECT] Fetching: {url}")
-                        subprocess.run(aria_cmd, shell=True, check=True, capture_output=not DEBUG)
-                        extract_cmd = f"tar -I 'pigz -p {NPROC} -b 256' -x --record-size=1M -f {archive_path} -C {path} {strip}"
-                        subprocess.run(extract_cmd, shell=True, check=True)
-                    
-                    duration = time.time() - start_time
-                    print(f"Synced {name} successfully! ({duration:.2f}s)")
-                    return True
-                except subprocess.CalledProcessError as e:
-                    print(f"  [RETRY {attempt}/{MAX_ATTEMPTS}] {name} failed with exit code {e.returncode}. Command: {e.cmd}")
-                    print(f"  [ERROR] Command failed for {name}: {e.cmd}")
-                    print(f"   Stderr: {e.stderr.decode() if e.stderr else 'No stderr'}")
-                    if attempt < MAX_ATTEMPTS:
-                        time.sleep(5)
-                except Exception as e:
-                    print(f"  [RETRY {attempt}/{MAX_ATTEMPTS}] {name} failed with exit code {e.returncode}. Command: {e.cmd}")
-                    print(f"  [ERROR] Failed to sync {name}")
-                    if attempt < MAX_ATTEMPTS:
-                        time.sleep(5)
-                finally:
-                    if os.path.exists(shm_workspace):
-                        shutil.rmtree(shm_workspace, ignore_errors=True)
-            return False
-        
+
         global_start = time.time()
-        
-        with open('manifest.xml', 'r') as f:
+
+        with open('manifest.xml', 'r', encoding='utf-8') as f:
             manifest_content = f.read()
-        
+
         root = ET.fromstring(manifest_content)
         top_dir = os.getcwd()
-        
+
         remotes = {r.get('name'): r.get('fetch').rstrip('/') for r in root.findall('remote')}
         default = root.find('default')
         def_remote = default.get('remote') if default is not None else None
         def_rev = default.get('revision') if default is not None else None
-        
+
         sync_tasks = []
         post_process_data = []
-        
+
         for project in root.findall('project'):
             name = project.get('name')
             path = project.get('path', name)
             remote_name = project.get('remote', def_remote)
             rev = project.get('revision', def_rev)
             base_url = remotes.get(remote_name)
-            
-            if not base_url: continue
+
+            if not base_url:
+                continue
+
+            children = list(project)
+            has_post_children = any(c.tag in ('linkfile', 'copyfile') for c in children)
+
+            if SKIP_PREBUILT_CLANG and "clang/host/linux-x86" in name and not has_post_children:
+                print(f"  [SKIP] {name} (external ZyC Clang already ready)")
+                continue
+
+            if SKIP_RUST_TOOLCHAINS and ("prebuilts/rust" in name or "prebuilts/clang-tools" in name) and not has_post_children:
+                print(f"  [SKIP] {name} (Rust build disabled)")
+                continue
+
+            if (
+                CACHE_BUILD_TOOLS_HIT
+                and "kernel/prebuilts/build-tools" in name
+                and path == CACHED_BUILD_TOOLS_PATH
+                and os.path.isdir(os.path.join(top_dir, path))
+                and os.listdir(os.path.join(top_dir, path))
+            ):
+                print(f"  [CACHE] Reusing cached {name} @{rev[:12]}")
+                for child in children:
+                    if child.tag in ['linkfile', 'copyfile']:
+                        post_process_data.append((path, child))
+                continue
 
             if base_url.rstrip("/").startswith("https://github.com/"):
                 project_repo = f"{base_url.rstrip('/').removeprefix('https://github.com/')}/{name}"
-                children = list(project)
-                if project_repo.lower() == TARGET_REPO.lower() and stage_local_project_files(path, rev, children):
+                is_same_repo = project_repo.lower() == TARGET_REPO.lower()
+                is_same_owner_sha = (
+                    bool(TARGET_REPO)
+                    and "/" in TARGET_REPO
+                    and project_repo.split("/", 1)[0].lower() == TARGET_REPO.split("/", 1)[0].lower()
+                    and bool(re.fullmatch(r"[0-9a-f]{40}", rev or ""))
+                )
+                if (is_same_repo or is_same_owner_sha) and stage_local_project_files(path, rev, children):
                     for child in children:
                         if child.tag in ['linkfile', 'copyfile']:
                             post_process_data.append((path, child))
                     continue
-            
+
             if "github.com" in base_url:
                 url = f"{base_url}/{name}/archive/{rev}.tar.gz"
                 strip = "--strip-components=1"
+                streamable = True
             elif "googlesource.com" in base_url:
                 url = f"{base_url}/{name}/+archive/{rev}.tar.gz"
                 strip = ""
+                streamable = False
             elif "git.codelinaro.org" in base_url:
                 url = f"{base_url}/{name}/-/archive/{rev}.tar.gz"
                 strip = "--strip-components=1"
+                streamable = False
             else:
                 continue
-            
-            sync_tasks.append((name, path, url, strip, rev))
-            
-            for child in project:
+
+            sync_tasks.append((name, path, url, strip, rev, streamable))
+
+            for child in children:
                 if child.tag in ['linkfile', 'copyfile']:
                     post_process_data.append((path, child))
-        
-        if DEBUG:
-            print(f"Starting parallel sync of {len(sync_tasks)} projects...")
-        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-            success_list = list(executor.map(sync_project, sync_tasks))
-            
-            if not all(success_list):
-                print("::error::One or more projects failed to sync!")
-                print("::endgroup::")
-                exit(1)
-        
+
+        needs_toolchain_cache = any(
+            any(repo_key in task[0] for repo_key in TOOLCHAIN_MAP)
+            for task in sync_tasks
+        )
+        CACHED_ASSETS = fetch_toolchain_cache_assets(TARGET_REPO, GITHUB_TOKEN) if needs_toolchain_cache else set()
+        PIGZ_THREADS = max(1, min(NPROC, max(2, (NPROC + 1) // 2)))
+        HAS_PIGZ = shutil.which("pigz") is not None
+        TAR_DECOMPRESS_OPT = f"-I 'pigz -p {PIGZ_THREADS} -b 256'" if HAS_PIGZ else "-z"
+        STREAM_DECOMPRESS_CMD = f"pigz -dc -p {PIGZ_THREADS}" if HAS_PIGZ else "gzip -dc"
+        MAX_WORKERS = max(1, min(len(sync_tasks), max(4, NPROC * 2))) if sync_tasks else 1
+
+        def sync_project(task):
+            name, path, url, strip, rev, streamable = task
+            if path not in ["./", "."]:
+                os.makedirs(path, exist_ok=True)
+
+            start_time = time.time()
+            MAX_ATTEMPTS = 3
+            quoted_path = shlex.quote(path)
+            quoted_url = shlex.quote(url)
+
+            label = None
+            for repo_key, type_label in TOOLCHAIN_MAP.items():
+                if repo_key in name:
+                    label = type_label
+                    break
+
+            for attempt in range(1, MAX_ATTEMPTS + 1):
+                temp_workspace = None
+                print(f"Syncing: {name} -> {path}")
+                try:
+                    found_in_cache = False
+                    if label and CACHED_ASSETS:
+                        base_filename = f"{label}-{rev}.tar.gz"
+                        BASE_URL = f"https://github.com/{TARGET_REPO}/releases/download/toolchain-cache"
+                        part_names = sorted(
+                            asset for asset in CACHED_ASSETS
+                            if asset.startswith(f"{base_filename}.part")
+                        )
+
+                        if base_filename in CACHED_ASSETS or part_names:
+                            temp_workspace = tempfile.mkdtemp(prefix="sync_", dir=choose_temp_root())
+                            if base_filename in CACHED_ASSETS:
+                                if DEBUG:
+                                    print(f"  [CACHE] Downloading single file: {base_filename}")
+                                aria_cmd = (
+                                    f"aria2c -x16 -s16 -k1M -j16 --retry-wait=5 --max-tries=10 "
+                                    f"-d {shlex.quote(temp_workspace)} --file-allocation=none "
+                                    f"{aria_quiet_flags} {aria2_headers} "
+                                    f"-o {shlex.quote(base_filename)} {shlex.quote(BASE_URL + '/' + base_filename)}"
+                                )
+                                subprocess.run(aria_cmd, shell=True, check=True, capture_output=not DEBUG)
+                                found_in_cache = True
+                            elif part_names:
+                                if DEBUG:
+                                    print(f"  [CACHE] Found {len(part_names)} parts. Downloading...")
+                                input_file_path = os.path.join(temp_workspace, "parts.urls")
+                                with open(input_file_path, "w", encoding="utf-8") as f:
+                                    for part_name in part_names:
+                                        f.write(f"{BASE_URL}/{part_name}\n  out={part_name}\n")
+                                aria_bulk_cmd = (
+                                    f"aria2c -x16 -s16 -k1M -j16 --retry-wait=5 --max-tries=10 "
+                                    f"-d {shlex.quote(temp_workspace)} --file-allocation=none "
+                                    f"{aria_quiet_flags} {aria2_headers} "
+                                    f"--input-file={shlex.quote(input_file_path)}"
+                                )
+                                subprocess.run(aria_bulk_cmd, shell=True, check=True, capture_output=not DEBUG)
+                                found_in_cache = True
+
+                    if found_in_cache:
+                        parts = sorted(glob.glob(os.path.join(temp_workspace, "*.part*")))
+                        if parts:
+                            source_cmd = "cat " + " ".join(shlex.quote(p) for p in parts)
+                        else:
+                            source_cmd = f"cat {shlex.quote(os.path.join(temp_workspace, base_filename))}"
+                        extract_cmd = (
+                            f"set -o pipefail; {source_cmd} | "
+                            f"tar {TAR_DECOMPRESS_OPT} -x --record-size=1M --no-same-owner -C {quoted_path} {strip}"
+                        )
+                        subprocess.run(["bash", "-c", extract_cmd], check=True)
+                    elif streamable:
+                        # GitHub dynamic archive endpoints do not support HTTP Range requests;
+                        # stream directly through pigz + tar to overlap network, CPU, and disk I/O
+                        # with zero temporary /dev/shm footprint.
+                        if DEBUG:
+                            print(f"  [STREAM] Fetching: {url}")
+                        stream_cmd = (
+                            f"set -o pipefail; "
+                            f"curl --fail --location --silent --show-error --proto '=https' "
+                            f"--connect-timeout 30 --max-time 600 --retry 3 --retry-all-errors --retry-delay 5 "
+                            f"-H 'Accept: */*' {quoted_url} | "
+                            f"{STREAM_DECOMPRESS_CMD} | "
+                            f"tar -x --record-size=1M --no-same-owner -C {quoted_path} {strip}"
+                        )
+                        subprocess.run(["bash", "-c", stream_cmd], check=True)
+                    else:
+                        temp_workspace = tempfile.mkdtemp(prefix="sync_", dir=choose_temp_root())
+                        direct_file = "dynamic_file.tar.gz"
+                        archive_path = os.path.join(temp_workspace, direct_file)
+                        aria_cmd = (
+                            f"aria2c -x16 -s16 -k1M -j16 --allow-overwrite=true --retry-wait=5 --max-tries=10 "
+                            f"-d {shlex.quote(temp_workspace)} -o {direct_file} "
+                            f"{aria_quiet_flags} {aria2_headers} {quoted_url}"
+                        )
+                        if DEBUG:
+                            print(f"  [DIRECT] Fetching: {url}")
+                        subprocess.run(aria_cmd, shell=True, check=True, capture_output=not DEBUG)
+                        extract_cmd = (
+                            f"tar {TAR_DECOMPRESS_OPT} -x --record-size=1M --no-same-owner "
+                            f"-f {shlex.quote(archive_path)} -C {quoted_path} {strip}"
+                        )
+                        subprocess.run(extract_cmd, shell=True, check=True)
+
+                    duration = time.time() - start_time
+                    print(f"Synced {name} successfully! ({duration:.2f}s)")
+                    return True
+                except subprocess.CalledProcessError as e:
+                    stderr = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+                    print(f"  [RETRY {attempt}/{MAX_ATTEMPTS}] {name} failed with exit code {e.returncode}. Command: {e.cmd}")
+                    if stderr.strip():
+                        print(f"   Stderr: {stderr.strip()}")
+                    if attempt < MAX_ATTEMPTS:
+                        time.sleep(5)
+                except Exception as e:
+                    print(f"  [RETRY {attempt}/{MAX_ATTEMPTS}] {name} failed: {type(e).__name__}: {e}")
+                    if attempt < MAX_ATTEMPTS:
+                        time.sleep(5)
+                finally:
+                    if temp_workspace and os.path.exists(temp_workspace):
+                        shutil.rmtree(temp_workspace, ignore_errors=True)
+            return False
+
+        if sync_tasks:
+            if DEBUG:
+                print(f"Starting parallel sync of {len(sync_tasks)} project(s) with {MAX_WORKERS} worker(s)...")
+            with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+                success_list = list(executor.map(sync_project, sync_tasks))
+                if not all(success_list):
+                    print("::error::One or more projects failed to sync!")
+                    print("::endgroup::")
+                    raise SystemExit(1)
+
         print("Processing linkfiles and copyfiles...")
         for path, child in post_process_data:
             src_rel = child.get('src')
             dest_rel = child.get('dest')
-            if not src_rel or not dest_rel: continue
-            
+            if not src_rel or not dest_rel:
+                continue
+
             src_path = os.path.join(top_dir, path, src_rel)
             dest_path = os.path.join(top_dir, dest_rel)
             os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-            
+
             if child.tag == 'linkfile':
-                if os.path.lexists(dest_path): os.remove(dest_path)
+                if os.path.lexists(dest_path):
+                    os.remove(dest_path)
                 rel_target = os.path.relpath(src_path, os.path.dirname(dest_path))
                 os.symlink(rel_target, dest_path)
                 print(f"  [Link] {dest_rel} -> {src_rel}")
             elif child.tag == 'copyfile':
                 shutil.copy2(src_path, dest_path)
                 print(f"  [Copy] {dest_rel} from {src_rel}")
-        
-        
+
         total_duration = time.time() - global_start
         minutes = int(total_duration // 60)
         seconds = total_duration % 60
         print(f"Kernel Sync completed in {minutes}m {seconds:.2f}s")
         print("::endgroup::")
+
+    - name: Save cached kernel-build-tools
+      if: ${{ steps.manifest.outputs.build_tools_rev != '' && steps.manifest.outputs.build_tools_path != '' && steps.cache-build-tools.outputs.cache-hit != 'true' }}
+      uses: actions/cache/save@v4
+      continue-on-error: true
+      with:
+        path: ${{ inputs.source_location }}/${{ steps.manifest.outputs.build_tools_path }}
+        key: kernel-build-tools-v1-${{ steps.manifest.outputs.build_tools_rev }}

@@ -3,203 +3,258 @@ name: Mirror static toolchains to GitHub Release
 permissions:
   contents: write
 
+concurrency:
+  group: mirror-toolchains
+  cancel-in-progress: false
+
 on:
   workflow_dispatch:
   workflow_call:
 
 jobs:
   prepare-release:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-
       - name: Ensure Single Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_REPO: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
         run: |
-          # Check if the release already exists
-          TARGET_REPO="${{ github.repository }}"
+          set -euo pipefail
           TAG_NAME="toolchain-cache"
-          
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          
+
           if ! gh release view "$TAG_NAME" --repo "$TARGET_REPO" >/dev/null 2>&1; then
-            echo "Release not found. Creating backdated tag and release..."
-            
-            git config --local user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git config --local user.name "github-actions[bot]"
-            
-            if ! git ls-remote --tags origin "refs/tags/$TAG_NAME" | grep -q "$TAG_NAME"; then
-              GIT_COMMITTER_DATE="2015-01-01T12:00:00" git tag -a "$TAG_NAME" -m "Internal Toolchains Cache"
-              git push origin "$TAG_NAME" || true
-            fi
-            
-            echo "Creating release..."
-            gh release create "$TAG_NAME" --title "Toolchains Mirror Cache" --notes "Deduplicated Toolchains for Kernel Build" --repo "$TARGET_REPO" || true
+            echo "Release not found. Creating release '$TAG_NAME'..."
+            gh release create "$TAG_NAME" \
+              --target "$GITHUB_SHA" \
+              --title "Toolchains Mirror Cache" \
+              --notes "Deduplicated Toolchains for Kernel Build" \
+              --repo "$TARGET_REPO" || true
           else
             echo "Release 'toolchain-cache' already exists. Skipping creation."
           fi
 
   generate-mirror-matrix:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     needs: prepare-release
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
+      has_missing: ${{ steps.set-matrix.outputs.has_missing }}
     steps:
       - name: Checkout Code
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+          sparse-checkout: |
+            configs/
+            manifests/
+          sparse-checkout-cone-mode: false
 
-      - name: Generate Mirror Matrix
-        id: generate-config
-        shell: bash
-        run: |
-          set -euo pipefail
-          
-          echo "[" > all_configs.json
-          mapfile -t files < <(find configs/ -name "*.json")
-          for i in "${!files[@]}"; do
-            cat "${files[$i]}" >> all_configs.json
-            [[ $((i+1)) -lt ${#files[@]} ]] && echo "," >> all_configs.json
-          done
-          echo "]" >> all_configs.json
-
-      - name: Resolve Unique Projects
+      - name: Resolve Unique Missing Projects
         id: set-matrix
         shell: python
         env:
           PYTHONUNBUFFERED: "1"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_REPO: ${{ github.repository }}
         run: |
-          import xml.etree.ElementTree as ET
+          import glob
           import json
           import os
-          import subprocess
           import shutil
-          
-          with open('all_configs.json', 'r') as f:
-              configs = json.load(f)
-          
+          import subprocess
+          import urllib.error
+          import urllib.request
+          import xml.etree.ElementTree as ET
+
+          def resolve_manifest_family(os_version):
+              if os_version.startswith("OOS"):
+                  return f"oos{os_version[3:]}"
+              if os_version.startswith("COS"):
+                  return f"coloros{os_version[3:]}"
+              return os_version.lower()
+
+          def fetch_existing_assets(repo, token):
+              url = f"https://api.github.com/repos/{repo}/releases/tags/toolchain-cache"
+              headers = {
+                  "Accept": "application/vnd.github+json",
+                  "User-Agent": "OnePlus-Mirror-Toolchains",
+              }
+              if token:
+                  headers["Authorization"] = f"Bearer {token}"
+              req = urllib.request.Request(url, headers=headers)
+              try:
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      payload = json.loads(resp.read().decode("utf-8"))
+                      return {a.get("name", "") for a in payload.get("assets", []) if a.get("name")}
+              except (urllib.error.URLError, OSError, ValueError) as exc:
+                  print(f"⚠️ Could not prefetch existing toolchain-cache assets: {exc}")
+                  return set()
+
+          config_paths = sorted(glob.glob("configs/**/*.json", recursive=True))
+          configs = []
+          for cfg_path in config_paths:
+              with open(cfg_path, "r", encoding="utf-8") as fh:
+                  configs.append(json.load(fh))
+
+          existing_assets = fetch_existing_assets(
+              os.environ.get("TARGET_REPO", ""),
+              os.environ.get("GITHUB_TOKEN", ""),
+          )
+          print(f"Found {len(existing_assets)} existing asset(s) in toolchain-cache release.")
+
           unique_toolchains = {}
           TOOLCHAIN_MAP = {
               "clang/host/linux-x86": "clang",
               "prebuilts/rust": "rust",
               "prebuilts/clang-tools": "clang-tools",
               "prebuilts/build-tools": "build-tools",
-              "AnyKernel3": "AnyKernel3"
+              "AnyKernel3": "AnyKernel3",
           }
-          
+
           print(f"Processing {len(configs)} configurations...")
           print("-" * 50)
-          
+
           for cfg in configs:
-              op_model = cfg.get('model', 'Unknown')
-              op_branch = cfg.get('branch', '')
-              op_manifest = cfg.get('manifest', '')
-              op_os_version = cfg.get('os_version', '').lower()
-              
+              op_model = cfg.get("model", "Unknown")
+              op_branch = cfg.get("branch", "")
+              op_manifest = cfg.get("manifest", "")
+              op_os_version = cfg.get("os_version", "")
+              manifest_family = resolve_manifest_family(op_os_version)
               xml_file = "temp_manifest.xml"
-              
+
               try:
                   if op_manifest.startswith("https://"):
-                      subprocess.run(f"curl -LfsS {op_manifest} -o {xml_file}", shell=True, check=True)
+                      subprocess.run(["curl", "-LfsS", op_manifest, "-o", xml_file], check=True)
                   elif op_branch.startswith("wild/"):
-                      shutil.copy(f"manifests/{op_os_version}/{op_manifest}", xml_file)
+                      shutil.copy(os.path.join("manifests", manifest_family, op_manifest), xml_file)
                   else:
                       url = f"https://raw.githubusercontent.com/OnePlusOSS/kernel_manifest/refs/heads/{op_branch}/{op_manifest}"
-                      subprocess.run(f"curl -LfsS {url} -o {xml_file}", shell=True, check=True)
-                  
+                      subprocess.run(["curl", "-LfsS", url, "-o", xml_file], check=True)
+
                   root = ET.parse(xml_file).getroot()
-                  remotes = {r.get('name'): r.get('fetch').rstrip('/') for r in root.findall('remote')}
-                  default = root.find('default')
-                  def_remote = default.get('remote') if default is not None else None
-                  def_rev = default.get('revision') if default is not None else None
-                  
-                  for project in root.findall('project'):
-                      name = project.get('name')
+                  remotes = {r.get("name"): r.get("fetch").rstrip("/") for r in root.findall("remote")}
+                  default = root.find("default")
+                  def_remote = default.get("remote") if default is not None else None
+                  def_rev = default.get("revision") if default is not None else None
+
+                  for project in root.findall("project"):
+                      name = project.get("name", "")
                       type_label = None
-                      
                       for repo_key, label in TOOLCHAIN_MAP.items():
-                        if repo_key in name:
-                            type_label = label
-                            break
-                      
-                      if type_label:
-                        remote_name = project.get('remote', def_remote)
-                        rev = project.get('revision', def_rev)
-                        base_url = remotes.get(remote_name, "").rstrip('/')
-                        cache_filename = f"{type_label}-{rev}.tar.gz"
-                        
-                        if not remote_name or not rev:
+                          if repo_key in name:
+                              type_label = label
+                              break
+
+                      if not type_label:
+                          continue
+
+                      remote_name = project.get("remote", def_remote)
+                      rev = project.get("revision", def_rev)
+                      base_url = remotes.get(remote_name, "").rstrip("/")
+                      cache_filename = f"{type_label}-{rev}.tar.gz"
+
+                      if not remote_name or not rev:
                           print(f"⚠️ Skipping toolchain project '{name}' because remote or revision cannot be resolved.")
                           continue
-                        
-                        if cache_filename not in unique_toolchains:
-                            if "googlesource.com" in base_url:
-                                dl_url = f"{base_url}/{name}/+archive/{rev}.tar.gz"
-                            elif "github.com" in base_url:
-                                dl_url = f"{base_url}/{name}/archive/{rev}.tar.gz"
-                            elif "git.codelinaro.org" in base_url or "gitlab.com" in base_url:
-                                dl_url = f"{base_url}/{name}/-/archive/{rev}.tar.gz"
-                            else:
-                                error_msg = f"❌ [FATAL] Unknown toolchain provider for: {base_url}"
-                                print(f"::error::{error_msg}")
-                                raise ValueError(error_msg)
-                            unique_toolchains[cache_filename] = {"rev": rev, "url": dl_url, "name": name, "type_label": type_label, "cache_file": cache_filename}
-                            print(f"🆕 [{op_model}][{op_os_version}] -> New {type_label} found: {rev}")
-                        else:
-                            print(f"♻️ [{op_model}][{op_os_version}] -> Using existing {type_label}: {rev}")
+
+                      already_cached = (
+                          cache_filename in existing_assets
+                          or f"{cache_filename}.partaa" in existing_assets
+                      )
+                      if already_cached:
+                          print(f"✅ [{op_model}][{manifest_family}] -> Already mirrored: {cache_filename}")
+                          continue
+
+                      if cache_filename not in unique_toolchains:
+                          if "googlesource.com" in base_url:
+                              dl_url = f"{base_url}/{name}/+archive/{rev}.tar.gz"
+                          elif "github.com" in base_url:
+                              dl_url = f"{base_url}/{name}/archive/{rev}.tar.gz"
+                          elif "git.codelinaro.org" in base_url or "gitlab.com" in base_url:
+                              dl_url = f"{base_url}/{name}/-/archive/{rev}.tar.gz"
+                          else:
+                              error_msg = f"❌ [FATAL] Unknown toolchain provider for: {base_url}"
+                              print(f"::error::{error_msg}")
+                              raise ValueError(error_msg)
+                          unique_toolchains[cache_filename] = {
+                              "rev": rev,
+                              "url": dl_url,
+                              "name": name,
+                              "type_label": type_label,
+                              "cache_file": cache_filename,
+                          }
+                          print(f"🆕 [{op_model}][{manifest_family}] -> Queued missing {type_label}: {rev}")
+                      else:
+                          print(f"♻️ [{op_model}][{manifest_family}] -> Already queued {type_label}: {rev}")
               except Exception as e:
                   print(f"⚠️ Failed to process {op_manifest}: {e}")
-          matrix = {"include": list(unique_toolchains.values())}
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+
+          missing_list = list(unique_toolchains.values())
+          matrix = {"include": missing_list}
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
               f.write(f"matrix={json.dumps(matrix)}\n")
-          print(f"✅ Found {len(unique_toolchains)} unique projects to mirror.")
+              f.write(f"has_missing={'true' if missing_list else 'false'}\n")
+          print(f"✅ Found {len(missing_list)} missing unique project(s) to mirror.")
 
   mirror-to-release:
-    name: build (${{ matrix.type_label }}, ${{ matrix.rev }})
+    name: mirror (${{ matrix.type_label }}, ${{ matrix.rev }})
     needs: [prepare-release, generate-mirror-matrix]
-    runs-on: ubuntu-latest
+    if: ${{ needs.generate-mirror-matrix.outputs.has_missing == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.generate-mirror-matrix.outputs.matrix) }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TARGET_REPO: ${{ github.repository }}
+      FILENAME: ${{ matrix.cache_file }}
+      DOWNLOAD_URL: ${{ matrix.url }}
+      TYPE_LABEL: ${{ matrix.type_label }}
+      REV: ${{ matrix.rev }}
     steps:
-      - name: Sync & Upload
+      - name: Ensure downloader installed
+        shell: bash
         run: |
-          TARGET_REPO="${{ github.repository }}"
-          REV="${{ matrix.rev }}"
-          FILENAME="${{ matrix.cache_file }}"
+          set -euo pipefail
+          if ! command -v aria2c >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Retries=3 -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 update -qq
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends aria2
+          fi
+
+      - name: Sync & Upload
+        shell: bash
+        run: |
+          set -euo pipefail
           BASE_URL="https://github.com/${TARGET_REPO}/releases/download/toolchain-cache"
-          
+
           echo "🔍 Checking if $FILENAME exists in mirror..."
-          
           STATUS=$(curl -IsL -o /dev/null -w "%{http_code}" "$BASE_URL/$FILENAME")
           PART_STATUS=$(curl -IsL -o /dev/null -w "%{http_code}" "$BASE_URL/${FILENAME}.partaa")
-          
+
           if [ "$STATUS" -eq 200 ] || [ "$PART_STATUS" -eq 200 ]; then
-            echo "✅ ${{ matrix.type_label }} revision ${{ matrix.rev }} already cached."
+            echo "✅ $TYPE_LABEL revision $REV already cached."
+            exit 0
+          fi
+
+          echo "📥 Not found. Downloading $TYPE_LABEL from source..."
+          aria2c -x16 -s16 -k1M -j5 --file-allocation=none --console-log-level=error \
+            --summary-interval=0 --retry-wait=5 --max-tries=10 -o "$FILENAME" "$DOWNLOAD_URL"
+
+          FILE_SIZE=$(stat -c%s "$FILENAME")
+          MAX_SIZE=2000000000 # ~1.86GB
+
+          if [ "$FILE_SIZE" -gt "$MAX_SIZE" ]; then
+            echo "⚠️ File > 2GB. Splitting..."
+            split -b 1500M -a 2 "$FILENAME" "${FILENAME}.part"
+            rm -f "$FILENAME"
+            echo "📤 Uploading split parts..."
+            gh release upload "toolchain-cache" "${FILENAME}".part* --clobber --repo "$TARGET_REPO"
           else
-            echo "📥 Not found. Downloading ${{ matrix.type_label }} from source..."
-            
-            aria2c -x16 -s16 -k1M -j5 --file-allocation=none --console-log-level=error --summary-interval=0 --retry-wait=5 --max-tries=10 -o "$FILENAME" "${{ matrix.url }}"
-            
-            FILE_SIZE=$(stat -c%s "$FILENAME")
-            MAX_SIZE=2000000000 # ~1.86GB
-            
-            if [ "$FILE_SIZE" -gt "$MAX_SIZE" ]; then
-              echo "⚠️ File > 2GB. Splitting..."
-              split -b 1500M -a 2 "$FILENAME" "${FILENAME}.part"
-              
-              for part in "${FILENAME}".part*; do
-                echo "📤 Uploading $part..."
-                gh release upload "toolchain-cache" "$part" --clobber --repo "$TARGET_REPO"
-              done
-            else
-              echo "📤 Uploading single file..."
-              gh release upload "toolchain-cache" "$FILENAME" --clobber --repo "$TARGET_REPO"
-            fi
+            echo "📤 Uploading single file..."
+            gh release upload "toolchain-cache" "$FILENAME" --clobber --repo "$TARGET_REPO"
           fi

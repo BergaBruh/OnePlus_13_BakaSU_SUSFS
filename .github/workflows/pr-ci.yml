@@ -21,15 +21,23 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
 
-      - name: Install test dependencies
+      - name: Install missing test dependencies
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get -o Acquire::Retries=3 -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            jq python3-yaml
+          missing=()
+          command -v jq >/dev/null 2>&1 || missing+=(jq)
+          python3 -c 'import yaml' 2>/dev/null || missing+=(python3-yaml)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            sudo apt-get -o Acquire::Retries=3 -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 update -qq
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              -o Dpkg::Options::=--force-unsafe-io \
+              "${missing[@]}"
+          else
+            echo "✅ Test dependencies (jq, python3-yaml) already installed"
+          fi
 
       - name: Validate shell syntax
         shell: bash
@@ -38,13 +46,18 @@ jobs:
           while IFS= read -r -d '' script; do
             bash -n "$script"
           done < <(find tests -type f -name '*.sh' -print0 | sort -z)
+          bash -n scripts/op13-baseline-build.sh
+          sh -n scripts/susfs-module-repair.sh
+          sh -n packaging/anykernel.sh
 
-      - name: Validate GitHub Actions YAML
+      - name: Validate YAML, JSON, and XML files
         shell: bash
         run: |
           set -euo pipefail
           python3 - <<'PY'
+          import json
           from pathlib import Path
+          import xml.etree.ElementTree as ET
           import yaml
 
           workflow_files = sorted(Path(".github").rglob("*.y*ml"))
@@ -53,22 +66,37 @@ jobs:
           for path in workflow_files:
               with path.open(encoding="utf-8") as handle:
                   yaml.safe_load(handle)
-              print(f"PASS: {path}")
+              print(f"PASS YAML: {path}")
+
+          json_files = sorted(list(Path("configs").rglob("*.json")) + list(Path(".github/update-state").glob("*.json")))
+          if not json_files:
+              raise SystemExit("no config/state JSON files found")
+          for path in json_files:
+              json.loads(path.read_text(encoding="utf-8"))
+              print(f"PASS JSON: {path}")
+
+          xml_files = sorted(Path("manifests").rglob("*.xml"))
+          if not xml_files:
+              raise SystemExit("no manifest XML files found")
+          for path in xml_files:
+              ET.parse(path)
+              print(f"PASS XML: {path}")
           PY
 
       - name: Run repository contracts
         shell: bash
         run: |
           set -euo pipefail
-          bash tests/op13-all-action-test.sh
-          bash tests/op13-coloros17-prep-test.sh
-          bash tests/op13-experimental-coloros17-contract-test.sh
-          bash tests/op13-baseline-build-test.sh
-          bash tests/release-workflow-contract-test.sh
-          bash tests/op13-experimental-resukisu-susfs-contract-test.sh
-          bash tests/root-driver-checkout-test.sh
-          bash tests/susfs-download-test.sh
-          bash tests/susfs-module-repair-test.sh
+          shopt -s nullglob
+          tests=(tests/*-test.sh)
+          if [ "${#tests[@]}" -eq 0 ]; then
+            echo "::error::No repository contract tests found"
+            exit 1
+          fi
+          for test in "${tests[@]}"; do
+            echo "=== Running $test ==="
+            bash "$test"
+          done
 
       - name: Check pull request whitespace
         if: ${{ github.event_name == 'pull_request' }}

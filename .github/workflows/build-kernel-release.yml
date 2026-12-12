@@ -4,6 +4,10 @@ permissions:
   contents: write
   actions: write
 
+concurrency:
+  group: build-kernel-release-${{ github.ref }}
+  cancel-in-progress: false
+
 on:
   workflow_dispatch:
     inputs:
@@ -93,7 +97,8 @@ on:
 
 jobs:
   set-op-model:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
       device_count: ${{ steps.set-matrix.outputs.count }}
@@ -154,6 +159,7 @@ jobs:
           
           case "$input" in
             OOS14+15+16)
+              jq_filter="map(select(.os_version == \"OOS14\" or .os_version == \"OOS15\" or .os_version == \"OOS16\"))"
               ;;
             OOS15+16)
               jq_filter="map(select(.os_version == \"OOS15\" or .os_version == \"OOS16\"))"
@@ -186,12 +192,16 @@ jobs:
               ;;
           esac
           
+          if [ -n "$config_path" ]; then
+            jq_filter="."
+          fi
+
           filtered=$(jq -c "$jq_filter" matrix.json)
           count=$(jq 'length' <<<"$filtered")
           
           filtered=$(echo "$filtered" | jq '
             sort_by(
-              (.os_version | gsub("OOS"; "") | tonumber) * -1,
+              (.os_version | gsub("^(OOS|COS)"; "") | tonumber? // 0) * -1,
               .model
             )
           ')
@@ -223,8 +233,8 @@ jobs:
           ksu_ref="${{ inputs.ksu_branch_or_hash }}"
           
           if [ "$ksu_type" == "ReSukiSU" ]; then
-            KSU_REPO_OWNER="ReSukiSU"
-            KSU_REPO_NAME="ReSukiSU"
+            KSU_REPO_OWNER="Baka-SU"
+            KSU_REPO_NAME="BakaSU"
           else
             KSU_REPO_OWNER="tiann"
             KSU_REPO_NAME="KernelSU"
@@ -556,7 +566,8 @@ jobs:
 
   prepare_ccache:
     name: Prepare ccache binary (download once)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       # Download the custom ccache binary ONCE for the whole matrix and share it as
       # an artifact. Previously every parallel matrix job curl'd the same GitHub raw
@@ -585,7 +596,7 @@ jobs:
           fi
           echo "::endgroup::"
       - name: Upload ccache artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ccache-binary
           path: ccache
@@ -600,6 +611,7 @@ jobs:
       needs.set-op-model.result == 'success' &&
       (needs.mirror_toolchain.result == 'success' || needs.mirror_toolchain.result == 'skipped')
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.set-op-model.outputs.matrix) }}
@@ -616,20 +628,13 @@ jobs:
         uses: ./.github/actions/disk-cleanup
 
       - name: Install Minimal Dependencies
-        run: |
-          set -euo pipefail
-          echo "::group::Install dependencies"
-          sudo apt-get -o Acquire::Retries=3 -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            git curl ca-certificates build-essential clang lld flex bison \
-            libelf-dev libssl-dev libncurses-dev zlib1g-dev lz4 \
-            libxml2-utils rsync unzip dwarves file python3 ccache jq bc dos2unix kmod libdw-dev elfutils pigz aria2 cpio python3-requests zip
-          sudo apt-get clean
-          echo "✅ Dependencies installed"
-          echo "::endgroup::"
+        uses: ./.github/actions/setup-build-env
+        with:
+          debug: ${{ inputs.debug }}
+          configure_ccache: false
 
       - name: Get prebuilt ccache (downloaded once by prepare_ccache)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ccache-binary
           path: ccache-dl
@@ -656,6 +661,9 @@ jobs:
         run: |
           echo "::group::Configure ccache environment"
           set -euo pipefail
+          LDCACHE_DIR="${{ github.workspace }}/.ldcache"
+          mkdir -p "$LDCACHE_DIR"
+          echo "LDCACHE_DIR=$LDCACHE_DIR" >> "$GITHUB_ENV"
           if command -v ccache >/dev/null 2>&1; then
             CACHE_DIR="${{ github.workspace }}/.ccache"
             CCACHE_LOG="${{ github.workspace }}/ccache.log"
@@ -675,16 +683,20 @@ jobs:
               "CCACHE_INODE_CACHE=true"
               "CCACHE_IS_KERNEL_COMPILING=true"
               "CCACHE_UMASK=002"
-              "CCACHE_LOGFILE=${CCACHE_LOG}"
               "CCACHE_SLOPPINESS=file_macro,time_macros,include_file_mtime,include_file_ctime,pch_defines,system_headers,locale"
             )
+            if [ "${{ inputs.debug }}" = "true" ]; then
+              SETTINGS+=("CCACHE_LOGFILE=${CCACHE_LOG}")
+            else
+              SETTINGS+=("CCACHE_LOGFILE=")
+            fi
             
             for setting in "${SETTINGS[@]}"; do
               export "$setting"
               echo "$setting" >> "$GITHUB_ENV"
             done
             
-            if ccache --help 2>&1 | grep -q 'depend_mode'; then
+            if ccache -p 2>/dev/null | grep -q 'depend_mode' || ccache --help 2>&1 | grep -q 'depend_mode'; then
               export CCACHE_DEPEND=true
               echo "CCACHE_DEPEND=true" >> "$GITHUB_ENV"
             fi
@@ -826,36 +838,23 @@ jobs:
           EOF
           fi
 
-      - name: 🧹 Final cleanup and space report
+      - name: 🧹 Final space report
         if: always()
         run: |
-          echo "::group::Cleanup"
-          
-          # Remove build artifacts but PRESERVE ccache
-          sudo rm -rf "$GITHUB_WORKSPACE/out" || true
-          sudo rm -rf "$GITHUB_WORKSPACE/build" || true
-          sudo rm -rf "$GITHUB_WORKSPACE/kernel/out" || true
-          sudo rm -rf "$GITHUB_WORKSPACE/.repo" || true
-          sudo rm -rf /tmp/* || true
-          
-          # Show ccache stats (don't clear it!)
+          echo "::group::Space Report"
           if command -v ccache >/dev/null 2>&1; then
-            echo ""
             echo "📊 ccache statistics after build:"
             ccache -s
-            echo ""
-            echo "💾 ccache preserved for next build"
           fi
-          
           echo ""
           echo "💽 Final disk usage:"
           df -h /
-          
           echo "::endgroup::"
 
   trigger-release:
     needs: [set-op-model, build]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     if: |
       !cancelled() &&
       inputs.make_release == true &&
@@ -957,7 +956,7 @@ jobs:
             <<< "${{ needs.set-op-model.outputs.active_gki_keys }}"
           
           cat << EOF > release_notes.md
-          # 🎯 OnePlus Kernels with $KSU_TYPE & SUSFS $SUSFS_BASE_VERSION
+          # 🎯 OnePlus Kernels with $ksu_type & SUSFS $SUSFS_BASE_VERSION
           
           > **Build Date:** $(date -u '+%Y-%m-%d %H:%M:%S UTC')  
           > **Build ID:** \`${{ github.run_id }}\`  
@@ -1071,9 +1070,9 @@ jobs:
           }
           
           ksu_display=$(ksu_display_value "$ksu_ref" "$ksu_resolved_hash")
-          if [ "$KSU_TYPE" = "ReSukiSU" ]; then
+          if [ "$ksu_type" = "ReSukiSU" ]; then
             cat << EOF >> release_notes.md
-          | **ReSukiSU Branch/Hash** | \`$KSU_BRANCH\` |
+          | **ReSukiSU Branch/Hash** | \`$ksu_display\` |
           | **ReSukiSU Version** | \`$ksu_ver_global\` |
           EOF
           elif [ "$ksu_type" == "KSU" ]; then
@@ -1242,12 +1241,12 @@ jobs:
 
       - name: 📤 Upload Release Assets Dynamically
         run: |
-          for file in ./downloaded-artifacts/*.zip; do
-            if [ -f "$file" ]; then
-              echo "Uploading $file..."
-              gh release upload "${{ env.NEW_TAG }}" "$file" --clobber
-            fi
-          done
+          shopt -s nullglob
+          zips=(./downloaded-artifacts/*.zip)
+          if [ "${#zips[@]}" -gt 0 ]; then
+            echo "Uploading ${#zips[@]} release asset(s)..."
+            gh release upload "${{ env.NEW_TAG }}" "${zips[@]}" --clobber
+          fi
 
       - name: 🧹 Dispatch stale ccache cleanup
         if: success()

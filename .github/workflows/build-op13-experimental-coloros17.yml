@@ -2,6 +2,7 @@ name: Experimental OP13 Global ColorOS 17 source-fallback
 
 on:
   workflow_dispatch:
+  workflow_call:
   push:
     branches: [main]
     paths:
@@ -11,6 +12,7 @@ on:
       - tests/op13-experimental-coloros17-contract-test.sh
       - .github/actions/build-kernel/**
       - .github/actions/kernel-source-sync/**
+      - .github/actions/setup-build-env/**
       - .github/workflows/build-op13-experimental-coloros17.yml
 
 permissions:
@@ -35,6 +37,7 @@ jobs:
       CCACHE_COMPRESSION: "true"
       CCACHE_COMPRESSION_LEVEL: "3"
       CCACHE_DIRECT: "true"
+      CCACHE_DEPEND: "true"
       CCACHE_FILE_CLONE: "true"
       CCACHE_INODE_CACHE: "true"
       CCACHE_IS_KERNEL_COMPILING: "true"
@@ -49,19 +52,9 @@ jobs:
           fetch-depth: 1
 
       - name: Install build dependencies
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo apt-get -o Acquire::Retries=3 -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            git curl ca-certificates build-essential clang lld flex bison \
-            libelf-dev libssl-dev libncurses-dev zlib1g-dev lz4 \
-            libxml2-utils rsync unzip dwarves file python3 ccache jq bc dos2unix \
-            kmod libdw-dev elfutils pigz aria2 cpio python3-requests zip
-          sudo apt-get clean
-          mkdir -p "$CCACHE_DIR" "$LDCACHE_DIR"
-          command -v ccache >/dev/null
-          ccache --version
+        uses: ./.github/actions/setup-build-env
+        with:
+          debug: true
 
       - name: Validate experimental COS17 contract
         shell: bash

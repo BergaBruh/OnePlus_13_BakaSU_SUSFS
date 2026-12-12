@@ -130,9 +130,14 @@ permissions:
   actions: write
   contents: read
 
+concurrency:
+  group: cleanup-ccache
+  cancel-in-progress: false
+
 jobs:
   analyze:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     outputs:
       should_cleanup: ${{ steps.analysis.outputs.should_cleanup }}
       total_cache_size: ${{ steps.analysis.outputs.total_size }}
@@ -172,6 +177,14 @@ jobs:
               stale: 0       // > 30 days
             };
             
+            function extractCcacheDevice(key) {
+              const v4Match = key.match(/^ccache-v\d+-(?:ReSukiSU|KSU)-(.+?)-(?:OOS|COS)\d+-/);
+              if (v4Match) return v4Match[1];
+              const legacyMatch = key.match(/^ccache-([^-]+)-/);
+              return legacyMatch ? legacyMatch[1] : null;
+            }
+            const pct = (part, whole) => (whole > 0 ? `${((part / whole) * 100).toFixed(1)}%` : '0.0%');
+
             // Collect all cache data
             while (true) {
               const res = await github.rest.actions.getActionsCacheList({
@@ -210,9 +223,8 @@ jobs:
                   cachesByType.ccache.count++;
                   
                   // Extract device name from ccache key
-                  const match = cache.key.match(/ccache-([^-]+)-/);
-                  if (match) {
-                    const device = match[1];
+                  const device = extractCcacheDevice(cache.key);
+                  if (device) {
                     if (!cachesByDevice.has(device)) {
                       cachesByDevice.set(device, { 
                         size: 0, 
@@ -234,7 +246,12 @@ jobs:
                 } else if (cache.key.includes('apt')) {
                   cachesByType.apt.size += cache.size_in_bytes;
                   cachesByType.apt.count++;
-                } else if (cache.key.includes('kernel') || cache.key.includes('android')) {
+                } else if (
+                  cache.key.includes('kernel') ||
+                  cache.key.includes('android') ||
+                  cache.key.startsWith('lto-') ||
+                  cache.key.startsWith('zyc-clang-')
+                ) {
                   cachesByType.kernel.size += cache.size_in_bytes;
                   cachesByType.kernel.count++;
                 } else {
@@ -295,22 +312,22 @@ jobs:
                 ['ccache (Kernel Builds)', 
                   cachesByType.ccache.count.toString(),
                   (cachesByType.ccache.size / 1024 / 1024 / 1024).toFixed(2),
-                  `${((cachesByType.ccache.size / totalCacheSize) * 100).toFixed(1)}%`
+                  pct(cachesByType.ccache.size, totalCacheSize)
                 ],
                 ['Kernel-related',
                   cachesByType.kernel.count.toString(),
                   (cachesByType.kernel.size / 1024 / 1024 / 1024).toFixed(2),
-                  `${((cachesByType.kernel.size / totalCacheSize) * 100).toFixed(1)}%`
+                  pct(cachesByType.kernel.size, totalCacheSize)
                 ],
                 ['APT Packages',
                   cachesByType.apt.count.toString(),
                   (cachesByType.apt.size / 1024 / 1024 / 1024).toFixed(2),
-                  `${((cachesByType.apt.size / totalCacheSize) * 100).toFixed(1)}%`
+                  pct(cachesByType.apt.size, totalCacheSize)
                 ],
                 ['Other',
                   cachesByType.other.count.toString(),
                   (cachesByType.other.size / 1024 / 1024 / 1024).toFixed(2),
-                  `${((cachesByType.other.size / totalCacheSize) * 100).toFixed(1)}%`
+                  pct(cachesByType.other.size, totalCacheSize)
                 ]
               ]);
             
@@ -318,7 +335,7 @@ jobs:
             if (cachesByType.ccache.count > 0) {
               const avgCcacheSize = cachesByType.ccache.size / cachesByType.ccache.count;
               const avgCcacheSizeMB = (avgCcacheSize / 1024 / 1024).toFixed(2);
-              const ccachePercent = ((cachesByType.ccache.size / totalCacheSize) * 100).toFixed(1);
+              const ccachePercent = totalCacheSize > 0 ? ((cachesByType.ccache.size / totalCacheSize) * 100).toFixed(1) : '0.0';
               
               summary.addRaw(`\n### ⚡ ccache Statistics\n\n`)
                 .addTable([
@@ -343,10 +360,10 @@ jobs:
             summary.addRaw(`\n### 📅 Cache Age Distribution\n\n`)
               .addTable([
                 [{data: 'Age Range', header: true}, {data: 'Count', header: true}, {data: 'Percentage', header: true}],
-                ['Fresh (< 7 days)', cacheAgeDistribution.fresh.toString(), `${((cacheAgeDistribution.fresh / cacheCount) * 100).toFixed(1)}%`],
-                ['Recent (7-14 days)', cacheAgeDistribution.recent.toString(), `${((cacheAgeDistribution.recent / cacheCount) * 100).toFixed(1)}%`],
-                ['Old (14-30 days)', cacheAgeDistribution.old.toString(), `${((cacheAgeDistribution.old / cacheCount) * 100).toFixed(1)}%`],
-                ['Stale (> 30 days)', cacheAgeDistribution.stale.toString(), `${((cacheAgeDistribution.stale / cacheCount) * 100).toFixed(1)}%`]
+                ['Fresh (< 7 days)', cacheAgeDistribution.fresh.toString(), pct(cacheAgeDistribution.fresh, cacheCount)],
+                ['Recent (7-14 days)', cacheAgeDistribution.recent.toString(), pct(cacheAgeDistribution.recent, cacheCount)],
+                ['Old (14-30 days)', cacheAgeDistribution.old.toString(), pct(cacheAgeDistribution.old, cacheCount)],
+                ['Stale (> 30 days)', cacheAgeDistribution.stale.toString(), pct(cacheAgeDistribution.stale, cacheCount)]
               ]);
             
             // Top devices by cache size
@@ -440,7 +457,7 @@ jobs:
               summary.addRaw(`\n⚡ **Force cleanup enabled** - proceeding regardless of usage\n`);
             }
             
-            summary.write();
+            await summary.write();
             
             console.log(`\n✅ Analysis complete:`);
             console.log(`   - Total: ${totalGB} GB (${usagePercent}%)`);
@@ -450,7 +467,8 @@ jobs:
             console.log(`   - Cleanup needed: ${shouldCleanup}`);
 
   cleanup-caches:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     needs: analyze
     if: |
       always() &&
@@ -466,9 +484,10 @@ jobs:
             const deviceFilter = '${{ inputs.device_filter }}';
             const cachePattern = '${{ inputs.cache_pattern }}';
             const dryRun = '${{ inputs.dry_run }}' === 'true';
-            const cacheAgeDays = parseInt('${{ inputs.cache_age_days }}');
+            const cacheAgeDays = parseInt('${{ inputs.cache_age_days }}', 10);
             const shouldCleanup = '${{ needs.analyze.outputs.should_cleanup }}' === 'true';
             const forceCleanup = '${{ inputs.force_cleanup }}' === 'true';
+            const usagePercent = '${{ needs.analyze.outputs.usage_percent }}' || '0.0';
             
             console.log(`🎯 Configuration:`);
             console.log(`   - Device Filter: ${deviceFilter}`);
@@ -482,9 +501,9 @@ jobs:
             if (!shouldCleanup && !forceCleanup && !dryRun) {
               console.log('ℹ️ Cache usage is healthy, skipping cleanup');
               console.log('💡 Use force_cleanup=true to cleanup anyway');
-              core.summary
+              await core.summary
                 .addHeading('ℹ️ Cleanup Skipped')
-                .addRaw(`Cache usage is healthy (${${{ needs.analyze.outputs.usage_percent }}}%)\n\n`)
+                .addRaw(`Cache usage is healthy (${usagePercent}%)\n\n`)
                 .addRaw('No cleanup needed at this time.\n')
                 .write();
               return;
@@ -556,6 +575,8 @@ jobs:
                 case 'kernel_only':
                   patternMatch = cacheKey.includes('kernel-') || 
                                cacheKey.includes('android') ||
+                               cacheKey.startsWith('lto-') ||
+                               cacheKey.startsWith('zyc-clang-') ||
                                cacheKey.startsWith('ccache-');
                   if (cacheKey.startsWith('ccache-')) category = 'ccache';
                   else category = 'kernel';
@@ -565,7 +586,7 @@ jobs:
                   patternMatch = cacheDate < cutoffDate;
                   if (cacheKey.startsWith('ccache-')) category = 'ccache';
                   else if (cacheKey.includes('apt')) category = 'apt';
-                  else if (cacheKey.includes('kernel')) category = 'kernel';
+                  else if (cacheKey.includes('kernel') || cacheKey.startsWith('lto-') || cacheKey.startsWith('zyc-clang-')) category = 'kernel';
                   break;
                   
                 case 'all_caches':
@@ -573,7 +594,7 @@ jobs:
                   patternMatch = true;
                   if (cacheKey.startsWith('ccache-')) category = 'ccache';
                   else if (cacheKey.includes('apt')) category = 'apt';
-                  else if (cacheKey.includes('kernel')) category = 'kernel';
+                  else if (cacheKey.includes('kernel') || cacheKey.startsWith('lto-') || cacheKey.startsWith('zyc-clang-')) category = 'kernel';
               }
               
               return { 
@@ -583,9 +604,10 @@ jobs:
               };
             }
             
-            // Fetch and process caches
+            // Fetch all matching caches first, then delete in bounded parallel batches
             console.log('🔍 Scanning caches...\n');
-            
+            const toDelete = [];
+
             while (true) {
               const res = await github.rest.actions.getActionsCacheList({
                 owner,
@@ -603,7 +625,7 @@ jobs:
                 const agedays = Math.floor((new Date() - new Date(cache.created_at)) / (1000 * 60 * 60 * 24));
                 
                 if (decision.delete) {
-                  deletedCaches.push({
+                  toDelete.push({
                     key: cache.key,
                     size: sizeMB,
                     sizeBytes: cache.size_in_bytes,
@@ -612,40 +634,6 @@ jobs:
                     id: cache.id,
                     category: decision.category
                   });
-                  
-                  if (dryRun) {
-                    console.log(`🔍 Would delete: ${cache.key}`);
-                    console.log(`   Size: ${sizeMB} MB | Age: ${agedays} days | Type: ${decision.category}`);
-                  } else {
-                    console.log(`🗑️ Deleting: ${cache.key}`);
-                    console.log(`   Size: ${sizeMB} MB | Age: ${agedays} days | Type: ${decision.category}`);
-                    
-                    try {
-                      // Use deleteActionsCacheByKey which is safer for caches created across different refs
-                      await github.rest.actions.deleteActionsCacheByKey({
-                        owner,
-                        repo,
-                        key: cache.key,
-                        ref: cache.ref || 'refs/heads/main'
-                      });
-                      
-                      totalDeleted++;
-                      totalSize += cache.size_in_bytes;
-                      
-                      // Update category stats
-                      deletionStats[decision.category].count++;
-                      deletionStats[decision.category].size += cache.size_in_bytes;
-                    } catch (error) {
-                      console.log(`   ⚠️ Failed: ${error.message}`);
-                      skippedCaches.push({
-                        key: cache.key,
-                        reason: error.message
-                      });
-                    }
-                  }
-                } else if (decision.reason !== 'device_filter') {
-                  // Only log non-device-filter skips in verbose mode
-                  // console.log(`⏭️ Skipping: ${cache.key} (${decision.reason})`);
                 }
               }
               
@@ -653,6 +641,43 @@ jobs:
               page++;
             }
             
+            const BATCH_SIZE = 5;
+            for (let i = 0; i < toDelete.length; i += BATCH_SIZE) {
+              const batch = toDelete.slice(i, i + BATCH_SIZE);
+              await Promise.all(batch.map(async (item) => {
+                if (dryRun) {
+                  console.log(`🔍 Would delete: ${item.key}`);
+                  console.log(`   Size: ${item.size} MB | Age: ${item.age} days | Type: ${item.category}`);
+                  deletedCaches.push(item);
+                  totalDeleted++;
+                  totalSize += item.sizeBytes;
+                  deletionStats[item.category].count++;
+                  deletionStats[item.category].size += item.sizeBytes;
+                } else {
+                  console.log(`🗑️ Deleting: ${item.key}`);
+                  console.log(`   Size: ${item.size} MB | Age: ${item.age} days | Type: ${item.category}`);
+                  try {
+                    await github.rest.actions.deleteActionsCacheById({
+                      owner,
+                      repo,
+                      cache_id: item.id
+                    });
+                    deletedCaches.push(item);
+                    totalDeleted++;
+                    totalSize += item.sizeBytes;
+                    deletionStats[item.category].count++;
+                    deletionStats[item.category].size += item.sizeBytes;
+                  } catch (error) {
+                    console.log(`   ⚠️ Failed: ${error.message}`);
+                    skippedCaches.push({
+                      key: item.key,
+                      reason: error.message
+                    });
+                  }
+                }
+              }));
+            }
+
             const sizeMB = (totalSize / 1024 / 1024).toFixed(2);
             const sizeGB = (totalSize / 1024 / 1024 / 1024).toFixed(2);
             
@@ -730,9 +755,10 @@ jobs:
               const deviceDeletions = new Map();
               for (const cache of deletedCaches) {
                 if (cache.category === 'ccache') {
-                  const match = cache.key.match(/ccache-([^-]+)-/);
-                  if (match) {
-                    const device = match[1];
+                  const v4Match = cache.key.match(/^ccache-v\d+-(?:ReSukiSU|KSU)-(.+?)-(?:OOS|COS)\d+-/);
+                  const legacyMatch = cache.key.match(/^ccache-([^-]+)-/);
+                  const device = v4Match ? v4Match[1] : (legacyMatch ? legacyMatch[1] : null);
+                  if (device) {
                     if (!deviceDeletions.has(device)) {
                       deviceDeletions.set(device, { count: 0, size: 0 });
                     }
@@ -769,10 +795,11 @@ jobs:
                 ]);
             }
             
-            summary.write();
+            await summary.write();
 
   cleanup-runs:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     needs: analyze
     if: |
       always() &&
@@ -821,6 +848,8 @@ jobs:
                 other: 0
               };
               
+              const runsToDelete = [];
+
               while (true) {
                 const runs = await github.rest.actions.listWorkflowRuns({
                   owner,
@@ -837,7 +866,10 @@ jobs:
                   const ageDays = Math.floor((new Date() - runDate) / (1000 * 60 * 60 * 24));
                   
                   // Count by status
-                  runsByStatus[run.conclusion || 'other']++;
+                  const statusKey = Object.prototype.hasOwnProperty.call(runsByStatus, run.conclusion)
+                    ? run.conclusion
+                    : 'other';
+                  runsByStatus[statusKey]++;
                   
                   // Track successful runs
                   if (run.conclusion === 'success') {
@@ -859,30 +891,39 @@ jobs:
                     (tooManySuccessful && isOld);
                   
                   if (shouldDelete) {
-                    if (dryRun) {
-                      console.log(`🔍 Would delete: #${run.run_number} (${run.conclusion}, ${ageDays}d old)`);
-                    } else {
-                      console.log(`🗑️ Deleting: #${run.run_number} (${run.conclusion}, ${ageDays}d old)`);
-                      
-                      try {
-                        await github.rest.actions.deleteWorkflowRun({
-                          owner,
-                          repo,
-                          run_id: run.id
-                        });
-                        deletedInWorkflow++;
-                        totalDeleted++;
-                      } catch (error) {
-                        console.log(`   ⚠️ Failed: ${error.message}`);
-                        failedInWorkflow++;
-                        totalFailed++;
-                      }
-                    }
+                    runsToDelete.push({ run, ageDays });
                   }
                 }
                 
                 if (runs.data.workflow_runs.length < 100) break;
                 page++;
+              }
+
+              const RUN_BATCH_SIZE = 5;
+              for (let i = 0; i < runsToDelete.length; i += RUN_BATCH_SIZE) {
+                const batch = runsToDelete.slice(i, i + RUN_BATCH_SIZE);
+                await Promise.all(batch.map(async ({ run, ageDays }) => {
+                  if (dryRun) {
+                    console.log(`🔍 Would delete: #${run.run_number} (${run.conclusion}, ${ageDays}d old)`);
+                    deletedInWorkflow++;
+                    totalDeleted++;
+                  } else {
+                    console.log(`🗑️ Deleting: #${run.run_number} (${run.conclusion}, ${ageDays}d old)`);
+                    try {
+                      await github.rest.actions.deleteWorkflowRun({
+                        owner,
+                        repo,
+                        run_id: run.id
+                      });
+                      deletedInWorkflow++;
+                      totalDeleted++;
+                    } catch (error) {
+                      console.log(`   ⚠️ Failed: ${error.message}`);
+                      failedInWorkflow++;
+                      totalFailed++;
+                    }
+                  }
+                }));
               }
               
               if (deletedInWorkflow > 0 || Object.values(runsByStatus).some(v => v > 0)) {
@@ -931,10 +972,11 @@ jobs:
                 ]);
             }
             
-            summary.write();
+            await summary.write();
 
   final-report:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     needs: [analyze, cleanup-caches, cleanup-runs]
     if: always()
     
@@ -981,14 +1023,20 @@ jobs:
                   cachesByType.ccache += cache.size_in_bytes;
                   
                   // Track build frequency
-                  const match = cache.key.match(/ccache-([^-]+)-/);
-                  if (match && new Date(cache.last_accessed_at) > recentCutoff) {
-                    const device = match[1];
+                  const v4Match = cache.key.match(/^ccache-v\d+-(?:ReSukiSU|KSU)-(.+?)-(?:OOS|COS)\d+-/);
+                  const legacyMatch = cache.key.match(/^ccache-([^-]+)-/);
+                  const device = v4Match ? v4Match[1] : (legacyMatch ? legacyMatch[1] : null);
+                  if (device && new Date(cache.last_accessed_at) > recentCutoff) {
                     buildFrequency.set(device, (buildFrequency.get(device) || 0) + 1);
                   }
                 } else if (cache.key.includes('apt')) {
                   cachesByType.apt += cache.size_in_bytes;
-                } else if (cache.key.includes('kernel') || cache.key.includes('android')) {
+                } else if (
+                  cache.key.includes('kernel') ||
+                  cache.key.includes('android') ||
+                  cache.key.startsWith('lto-') ||
+                  cache.key.startsWith('zyc-clang-')
+                ) {
                   cachesByType.kernel += cache.size_in_bytes;
                 } else {
                   cachesByType.other += cache.size_in_bytes;
@@ -1097,7 +1145,7 @@ jobs:
               .addRaw(`- **Monthly:** For light usage (< 5 devices)\n`)
               .addRaw(`- **On-demand:** When usage exceeds 75%\n`);
             
-            summary.write();
+            await summary.write();
             
             console.log(`\n✅ Final report generated`);
             console.log(`   - Current usage: ${totalGB} GB (${usagePercent}%)`);
